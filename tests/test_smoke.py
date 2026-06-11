@@ -14,13 +14,12 @@ os.environ["BASE_URL"] = "http://testserver"
 
 import pytest
 from fastapi.testclient import TestClient
-
-from app.main import app
-from app.services import audio
+from app.services import audio  # no app.config dependency — safe to import early
 
 
 @pytest.fixture(scope="module")
 def client():
+    from app.main import app
     with TestClient(app) as c:
         yield c
 
@@ -424,7 +423,7 @@ def test_admin_grant_credits(client):
     )
     assert r.status_code == 401  # no admin key
 
-    admin_key = {"X-Admin-Api-Key": "dev-admin-key-change-me"}
+    admin_key = {"X-Admin-Api-Key": os.environ.get("ADMIN_API_KEY", "dev-admin-key-change-me")}
     r = client.post(
         "/v1/admin/users/credits",
         json={"user_id": user_id, "amount": 500, "reason": "Компенсация"},

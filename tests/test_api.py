@@ -36,8 +36,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from app.main import app
-from app.services import audio
+from app.services import audio  # no app.config dependency — safe to import early
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -45,6 +44,7 @@ from app.services import audio
 
 @pytest.fixture(scope="module")
 def client():
+    from app.main import app
     with TestClient(app) as c:
         yield c
 
