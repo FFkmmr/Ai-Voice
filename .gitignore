@@ -1,0 +1,10 @@
+﻿.venv/
+__pycache__/
+*.pyc
+.env
+*.pem
+aivoice.db
+test_aivoice.db
+storage/
+test_storage/
+.pytest_cache/

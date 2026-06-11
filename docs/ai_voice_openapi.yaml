@@ -1,0 +1,3349 @@
+openapi: 3.0.3
+info:
+  title: AI Voice API
+  version: 1.0.0
+  description: |
+    # AI Voice — Backend Specification
+
+    Backend API для iOS-приложения генерации и обработки голоса: Text-to-Speech, Voice Changer,
+    Dubbing, Translation, поблочный редактор, pronunciation dictionary, подписки / кредиты.
+
+    Backend выступает как безопасная прокладка между iOS-клиентом и AI/audio provider API.
+    Клиент никогда не общается с провайдером напрямую и не содержит provider API keys.
+    Все тяжёлые операции (TTS, voice conversion, dubbing) — асинхронные, через job queue с polling статуса.
+
+    **Стек:** Python/FastAPI, PostgreSQL, Redis + workers, S3-compatible storage.
+
+    **Зоны ответственности backend:** авторизация, хранение проектов, интеграция с AI-провайдером,
+    upload/download orchestration, job queue и статусы, billing / credits, pronunciation rules,
+    export asset management.
+
+    Продукт solo-user: team workspace, shared dictionaries, collaboration, роли и права — вне scope.
+
+    ---
+
+    ## Сущности
+
+    Структуры полей — см. `components/schemas`. Здесь — доменная логика каждой сущности.
+
+    ### User
+    - Основной путь — анонимная регистрация по `user_id`: клиент генерирует стабильный UUID при
+      первом запуске, хранит в Keychain и регистрируется через `POST /auth/register`. `id`
+      пользователя = этот `user_id`; он же передаётся в Adapty как `customer_user_id`.
+    - Один аккаунт = один auth_provider (`device` или `email`). Связывание в v1 не делаем.
+    - `email` = null для анонимных (device) пользователей.
+    - Пароль (для email) хранится как bcrypt/argon2 hash, в API никогда не возвращается.
+    - Удаление аккаунта (`DELETE /me`) обязательно — требование App Store Review.
+
+    ### Subscription
+    - Источник истины по подписке — Apple (через Adapty). Backend хранит снапшот.
+    - Обновление статуса: основной путь — webhook `POST /webhooks/adapty` (purchase / renewal /
+      expiration / refund); дополнительный — прямая валидация `POST /billing/validate-ios-purchase`.
+    - `grace_period` — billing retry от Apple: доступ сохраняется, в клиенте warning «payment failed».
+    - У каждого пользователя всегда ровно одна Subscription (на free создаётся при регистрации).
+
+    ### CreditLedger
+    Журнал движения кредитов. Баланс пользователя = сумма всех записей.
+    - **1 кредит = 1 секунда сгенерированного аудио** (округление вверх до секунды).
+    - Баланс никогда не мутируется как одно число — только append-only журнал (audit-требование).
+    - Жизненный цикл при генерации:
+      1. При создании job создаётся `hold` на **оценочную** стоимость.
+      2. При успехе hold заменяется на `debit` по **фактической** длительности результата (разница возвращается).
+      3. При ошибке job hold снимается записью `refund` — пользователь не платит за failed jobs.
+    - `expire` — сгорание неиспользованных подписочных кредитов при ренью (кредиты из credit packs не сгорают).
+    - Записи не удаляются. Audit logging для всех billing-операций обязателен.
+
+    **Стоимость операций:**
+
+    | Операция | Стоимость | Оценка для hold |
+    |---|---|---|
+    | TTS generate / block render | длительность результата, сек | `ceil(chars / 15)` |
+    | TTS preview | бесплатно (лимит в день) | — |
+    | Voice Changer | длительность входного аудио, сек | по metadata входного файла |
+    | Dubbing | длительность входного × 2 | по metadata входного файла |
+    | Translation | бесплатно (rate limit) | — |
+    | Pronunciation preview | бесплатно (лимит в день) | — |
+    | Project render (сборка блоков) | бесплатно — склейка уже сгенерированного | — |
+    | Export / transcode | бесплатно | — |
+
+    **Планы:**
+
+    | План | Кредиты | Premium voices | Product ID |
+    |---|---|---|---|
+    | Free | 60 one-time при регистрации | нет | — |
+    | Plus | 1800 / мес | да | `com.aivoice.plus.monthly` |
+    | Pro | 7200 / мес | да | `com.aivoice.pro.monthly` |
+    | Credit pack S | +600 (не сгорают) | — | `com.aivoice.credits.600` |
+    | Credit pack L | +3000 (не сгорают) | — | `com.aivoice.credits.3000` |
+
+    ### Voice
+    Каталог доступных голосов, маппится на голоса AI-провайдера.
+    - Каталог синкается с провайдером периодической задачей, клиент получает его через `GET /voices`.
+    - `is_premium` голоса доступны только на plus/pro — backend валидирует при создании job
+      (`403 PREMIUM_VOICE_REQUIRED`).
+    - `styles` опциональны — зависят от провайдера; пустой массив = только дефолтный стиль.
+    - `provider_voice_id` наружу не отдаётся — клиент работает только с нашим `id`.
+    - Неактивный голос скрыт из каталога, но старые проекты с ним продолжают воспроизводиться.
+
+    ### Project
+    - `status` — агрегатный: `processing` если есть хотя бы один активный job; `ready` когда есть актуальный output.
+    - Для `tts`-проектов контент живёт в блоках. Для `voice_changer` и `dubbing` блоки не нужны —
+      результат привязан к проекту напрямую через `output_asset_id`.
+    - Soft delete: `DELETE` ставит `deleted_at`, файлы в storage удаляются через 7 дней.
+    - `POST /projects/{id}/duplicate` копирует проект, блоки и ссылки на готовые ассеты —
+      без перегенерации и без списания кредитов.
+
+    ### ProjectBlock
+    Блок сценария TTS-проекта. Проект = упорядоченный набор блоков.
+    - `order_index` — плотная нумерация с 0; порядок меняется через `POST /projects/{id}/blocks/reorder`
+      одним запросом (не по одному PATCH).
+    - Изменение текста / голоса / настроек **не** запускает генерацию автоматически — блок помечается
+      как stale (`is_stale: true`, вычисляется: настройки изменены после создания активного варианта).
+      Генерация — только явным `POST /blocks/{id}/rerender`.
+    - `pauses.inline` — паузы внутри текста по символьной позиции; `before_ms`/`after_ms` — паузы
+      на стыках блоков, применяются при сборке проекта.
+    - Лимиты: 2000 символов на блок, 50 блоков на проект.
+
+    ### BlockVariant
+    Сгенерированная версия блока. Один блок может иметь несколько вариантов (A/B compare).
+    - `settings_json` — иммутабельный снапшот настроек на момент генерации: даже если блок потом
+      отредактировали, вариант хранит то, из чего был сгенерирован.
+    - `POST /blocks/{id}/rerender` создаёт вариант и **автоматически делает его активным** после
+      успешной генерации (основной флоу «поправил текст → пересобрал»).
+    - `POST /blocks/{id}/variants` создаёт вариант **без** автоактивации — для сценария Compare
+      Variants; финальный выбирается через `POST /blocks/{id}/select-variant`.
+    - Храним максимум 5 последних вариантов на блок; старые неактивные удаляются вместе с ассетами.
+
+    ### PronunciationRule
+    - Scope: `project_id = null` → глобальное правило пользователя; иначе действует только внутри
+      проекта. **Project-правило перекрывает глобальное** при совпадении `term + locale`.
+    - Применение — на backend перед отправкой текста провайдеру: текст блока проходит подстановку
+      правил (case-insensitive по `term`, целые слова). Клиент правила к тексту не применяет.
+    - `rule_type` для `number` / `date` / `currency` задаёт формат чтения класса значений
+      (например, «читать даты как DD month YYYY»), `term` в этом случае — паттерн/пример.
+    - Дубликат `term + locale + scope` → `409`.
+    - Лимиты: 500 глобальных правил на пользователя, 200 на проект.
+    - Shared/team dictionaries — вне scope. IPA editor и smart pronunciation warnings — вне scope v1.
+
+    ### RenderJob
+    Единица асинхронной работы. Всё долгое — через RenderJob.
+    - Polling-модель в v1: клиент опрашивает `GET /jobs/{id}`. Push — опционально (см. ниже).
+    - `error.message` всегда пригоден для показа пользователю («Файл слишком длинный, максимум
+      30 минут») — провайдерские stack traces туда не попадают.
+    - Worker timeout: TTS/voice_change — 5 мин, dubbing — 60 мин. По истечении job → `failed`,
+      `error.code: PROVIDER_TIMEOUT`, кредиты возвращаются.
+    - Retry: 1 автоматический ретрай на провайдерские 5xx, прозрачно для клиента.
+    - Jobs старше 90 дней архивируются (из API пропадают).
+
+    ### Asset
+    - Скачивание — только через signed URLs с TTL 1 час; прямых публичных ссылок нет.
+      `GET /assets/{id}` каждый раз выдаёт свежий signed URL.
+    - `awaiting_upload` — создан под presigned upload, файл ещё не загружен.
+      Не подтверждённые за 24 часа ассеты удаляются.
+    - Retention: `preview` — 24 часа; `source_*` — 30 дней после завершения jobs;
+      `output_*` и `export` живут пока жив проект.
+    - Доступ строго по `user_id` — чужой asset → `404` (не `403`, чтобы не раскрывать существование).
+
+    ---
+
+    ## Авторизация
+
+    ### Токены
+    - **Access token** — JWT (RS256), TTL 1 час. Передаётся в `Authorization: Bearer <jwt>`.
+    - **Refresh token** — opaque, TTL 90 дней, one-time use с ротацией: каждый `POST /auth/refresh`
+      выдаёт новую пару и инвалидирует старый refresh.
+    - На iOS оба токена хранятся в Keychain. Provider API keys на клиенте отсутствуют.
+    - Повторное использование уже сротированного refresh token → инвалидация всей цепочки сессии
+      (защита от кражи токена).
+
+    ### Флоу регистрации по user_id (основной)
+    1. При первом запуске клиент генерирует стабильный UUID (`user_id`) и сохраняет его в Keychain.
+    2. `POST /auth/register { user_id }`.
+    3. Backend создаёт пользователя с `id = user_id` (+ free Subscription + signup grant 60 кредитов)
+       или, если такой `user_id` уже зарегистрирован, просто выдаёт новую пару токенов (идемпотентно).
+    4. Тот же `user_id` клиент передаёт в Adapty SDK как `customer_user_id` — по нему webhook
+       находит пользователя при событиях покупок.
+    5. Знание `user_id` = доступ к аккаунту: хранится только в Keychain, не попадает в логи/аналитику.
+
+    ### Флоу Email (опциональный)
+    - `POST /auth/email/signup` → создание аккаунта, пара токенов сразу (email-верификация в v1 не блокирует вход).
+    - `POST /auth/email/signin` → пара токенов. Брутфорс-защита: 5 неудачных попыток → блок на 15 мин по email+IP.
+
+    ### Серверные ключи
+    - `/webhooks/*` — заголовок `Adapty-Signature` (shared secret), JWT не используется.
+    - `/admin/*` — заголовок `X-Admin-Api-Key`; никогда не вызывается из мобильного приложения.
+
+    ---
+
+    ## Логика job processing
+
+    Единый pipeline для всех типов генерации:
+
+    ```
+    Клиент                Backend                    Worker                AI Provider
+      │  POST /tts/generate  │                          │                       │
+      │─────────────────────>│ валидация лимитов        │                       │
+      │                      │ hold кредитов            │                       │
+      │                      │ создание RenderJob       │                       │
+      │   202 { job_id }     │ → очередь (Redis)        │                       │
+      │<─────────────────────│                          │                       │
+      │                      │                          │  запрос к провайдеру  │
+      │                      │                          │──────────────────────>│
+      │  GET /jobs/{id}      │                          │  сохранить            │
+      │─────────────────────>│ status: processing       │  provider_job_id      │
+      │      (polling)       │                          │                       │
+      │                      │                          │   результат / статус  │
+      │                      │                          │<──────────────────────│
+      │                      │   файл → S3, Asset       │                       │
+      │                      │   debit кредитов         │                       │
+      │  GET /jobs/{id}      │   привязка к блоку/проекту                       │
+      │─────────────────────>│ status: completed        │                       │
+      │<─────────────────────│ + output_asset           │                       │
+    ```
+
+    **Шаги:**
+    1. Клиент отправляет запрос на создание задачи.
+    2. Backend валидирует входные данные и лимиты: баланс кредитов ≥ оценки → иначе
+       `402 INSUFFICIENT_CREDITS` (job не создаётся).
+    3. Кредиты резервируются (`hold` в CreditLedger).
+    4. Создаётся RenderJob со статусом `queued`, ответ клиенту — `202` с объектом job.
+    5. Worker забирает задачу, отправляет провайдеру, сохраняет `provider_job_id`, обновляет статус.
+    6. По завершении: результат скачивается в S3, создаётся Asset, hold → debit по фактической
+       длительности, результат прикрепляется к проекту/блоку/варианту.
+    7. При ошибке: status `failed` + `error.code`/`error.message`, hold → refund.
+
+    **Polling:**
+    - Рекомендуемые интервалы отдаются сервером в поле `poll_interval_sec`:
+      TTS / voice change — 2 сек; dubbing — 10 сек.
+    - Клиент может уйти с экрана и вернуться: job живёт на сервере,
+      история — `GET /projects/{id}/jobs`.
+
+    ---
+
+    ## Логика загрузки файлов
+
+    Файлы (voice changer, dubbing) **не** проксируются через API — загрузка напрямую в S3 по
+    presigned URL. Это даёт background upload / resume на iOS (URLSession background session)
+    и снимает нагрузку с API.
+
+    **Флоу:**
+    1. Клиент вызывает `POST /voice-changer/upload` или `POST /dubbing/upload` с метаданными файла.
+    2. Backend валидирует формат и размер, создаёт Asset (`status: awaiting_upload`),
+       возвращает `{ asset_id, upload_url, expires_at }`.
+    3. Клиент делает `PUT` файла на `upload_url` (presigned S3, TTL 1 час).
+    4. Клиент вызывает `POST /voice-changer/convert` / `POST /dubbing/start` с `asset_id` —
+       backend проверяет, что файл реально загружен (HEAD в S3), извлекает длительность,
+       помечает Asset `ready`.
+
+    **Ограничения:**
+
+    | | Voice Changer | Dubbing |
+    |---|---|---|
+    | Форматы | mp3, wav, m4a | mp3, wav, m4a, mp4, mov |
+    | Max размер | 100 MB | 500 MB |
+    | Max длительность (free) | 1 мин | 5 мин |
+    | Max длительность (plus/pro) | 15 мин | 30 мин |
+
+    - Неподдерживаемый формат → `400 UNSUPPORTED_FORMAT` сразу на шаге 1 (по mime_type)
+      и повторно на шаге 4 (по реальному содержимому).
+    - Превышение длительности обнаруживается на шаге 4 → `400 DURATION_LIMIT_EXCEEDED`
+      с лимитом в `details`.
+
+    ---
+
+    ## Логика блочного редактора и вариантов
+
+    ### Редактирование
+    - TTS-проект — это упорядоченные блоки. CRUD блоков мгновенный, без генерации.
+    - После изменения текста/настроек блок становится stale — клиент показывает индикатор «нужен re-render».
+    - `POST /blocks/{id}/rerender` — основной сценарий: создаёт BlockVariant + RenderJob
+      (`block_render`), по успеху вариант автоматически становится активным.
+
+    ### Варианты и сравнение (Compare Variants)
+    - `POST /blocks/{id}/variants` — генерирует альтернативную версию **без** смены активной.
+      Можно передать override настроек (другой голос/стиль/скорость) поверх текущих настроек блока.
+    - Клиент проигрывает варианты A/B по их ассетам, выбирает финальный:
+      `POST /blocks/{id}/select-variant` — мгновенно, без генерации.
+    - Каждый вариант — отдельная генерация и отдельное списание кредитов.
+
+    ### Сборка проекта
+    - `POST /projects/{id}/render` — собирает итоговый файл: конкатенация output-ассетов активных
+      вариантов всех блоков по `order_index` + паузы `before_ms`/`after_ms`.
+    - Это **склейка на нашей стороне** (ffmpeg в worker), провайдер не вызывается → кредиты не списываются.
+    - Если есть блоки без активного варианта или stale-блоки → `409 PROJECT_NOT_RENDERABLE` со
+      списком проблемных `block_ids` в `details`. Stale-блоки — warning: клиент может передать
+      `force: true` и собрать с устаревшим аудио.
+    - Результат — Asset `output_audio`, пишется в `project.output_asset_id`.
+      Экспорт и шаринг работают с ним.
+
+    ---
+
+    ## Логика pronunciation rules
+
+    - Правила применяются **на backend** в момент генерации (TTS generate / preview, block render,
+      dubbing): текст проходит подстановку до отправки провайдеру.
+    - Порядок применения: project-правила → затем глобальные (по терминам, которые ещё не заменены).
+      Совпадение — case-insensitive, по целым словам/фразам.
+    - Локаль правила должна совпадать с локалью голоса генерации, иначе правило игнорируется.
+    - `POST /pronunciation-rules/preview` — короткая TTS-генерация фразы с применённым правилом
+      (job `pronunciation_preview`, бесплатно, лимит в день). Правило можно передать в body без
+      сохранения — проверка до создания.
+
+    ---
+
+    ## Логика billing
+
+    ### Adapty webhook (основной путь обновления покупок)
+    1. Клиент совершает покупку через StoreKit 2 / Adapty SDK; `customer_user_id` в Adapty = `user_id` регистрации.
+    2. Adapty отправляет событие на `POST /webhooks/adapty` (верификация — заголовок `Adapty-Signature`).
+    3. Backend находит пользователя по `customer_user_id` и применяет продукт:
+       - подписка (`subscription_initial_purchase`, `subscription_renewed`, `trial_converted`) →
+         обновление Subscription + месячный grant кредитов;
+       - credit pack (`non_subscription_purchase`) → запись `purchase` в CreditLedger;
+       - `subscription_expired` / `subscription_refunded` → план сбрасывается на free.
+    4. Идемпотентность по `event_id` — ретраи Adapty не начисляют кредиты дважды.
+    5. Webhook отвечает `200` на любой корректно подписанный запрос, включая неизвестные типы
+       событий и неизвестных пользователей (требование retry-механики Adapty).
+    6. Клиент в этом не участвует — при следующем `GET /me/subscription` / `GET /me/credits`
+       видит актуальное состояние.
+
+    ### Прямая валидация покупки (дополнительный путь)
+    1. `POST /billing/validate-ios-purchase` с `transaction_id`.
+    2. Backend верифицирует через Apple App Store Server API.
+    3. Подписка: обновляется Subscription, начисляется месячный grant кредитов. Идемпотентность
+       по `transaction_id` — повторная валидация (restore purchases) не начисляет кредиты дважды.
+    4. Credit pack (consumable): запись `purchase` в CreditLedger.
+    5. Ответ — актуальные plan + balance, клиент сразу обновляет UI.
+
+    ### Админ-начисления
+    - `POST /admin/users/credits` — ручное начисление кредитов пользователю по `user_id`
+      (поддержка, акции, компенсации). Auth — `X-Admin-Api-Key`; ключ никогда не попадает
+      в мобильное приложение.
+    - Начисление пишется в CreditLedger с `source: admin_adjustment` — видно в `GET /billing/history`.
+
+    ### Refund
+    - Refund → план сбрасывается; начисленные кредиты при refund подписки списываются (баланс
+      может уйти в минус; новые генерации блокируются до пополнения).
+
+    ### Блокировка по лимиту
+    - Любая генерация при `available < оценка` → `402 INSUFFICIENT_CREDITS`,
+      в `details`: `{ "required": 120, "balance": 40 }`. Клиент показывает paywall.
+    - Restore purchases: клиент перечитывает транзакции через StoreKit и повторяет validate
+      для каждой (идемпотентно) — отдельный эндпоинт не нужен.
+
+    ---
+
+    ## Обработка ошибок — единый формат
+
+    Все ошибочные ответы: `{ "error": { "code", "message", "details" } }`.
+    - `code` — машиночитаемый, стабильный, для логики клиента.
+    - `message` — локализован по `X-Locale`, безопасен для показа пользователю as is.
+    - `details` — структурированный контекст или `null`.
+
+    | HTTP Status | Когда |
+    |---|---|
+    | `200` / `201` | Успех |
+    | `202` | Job принят в обработку |
+    | `204` | Успешное удаление / logout |
+    | `400` | Невалидный запрос: `TEXT_TOO_LONG`, `UNSUPPORTED_FORMAT`, `FILE_TOO_LARGE`, `DURATION_LIMIT_EXCEEDED`, `LANGUAGE_NOT_SUPPORTED`, `VALIDATION_ERROR` |
+    | `401` | Невалидный/протухший access token (`TOKEN_EXPIRED` → клиент делает refresh), `INVALID_CREDENTIALS` |
+    | `402` | `INSUFFICIENT_CREDITS` → клиент показывает paywall |
+    | `403` | `PREMIUM_VOICE_REQUIRED`, `PLAN_LIMIT_EXCEEDED` |
+    | `404` | Ресурс не найден или принадлежит другому пользователю |
+    | `409` | Конфликт: `RULE_ALREADY_EXISTS`, `BLOCK_RENDER_IN_PROGRESS`, `PROJECT_NOT_RENDERABLE`, `ASSET_IN_USE` |
+    | `429` | Rate limit / дневные лимиты превью |
+    | `500` | Внутренняя ошибка |
+    | `503` | Внешний сервис недоступен (Apple, AI provider) |
+
+    Ошибки генерации (provider failed) **не** возвращаются HTTP-статусом — job создаётся успешно
+    (`202`), ошибка приходит в `status: failed` job'а с понятным `error.message`.
+
+    ---
+
+    ## Rate Limiting
+
+    | Endpoint | Free | Plus / Pro |
+    |---|---|---|
+    | `POST /tts/preview` | 20 / 24h | 200 / 24h |
+    | `POST /pronunciation-rules/preview` | 10 / 24h | 100 / 24h |
+    | `POST /translate/text` | 20 / 24h | 500 / 24h |
+    | Создание jobs (суммарно) | 30 / 24h | 300 / 24h |
+    | Остальные эндпоинты | 60 / мин | 60 / мин |
+
+    - Лимит по `user_id`, rolling window 24h, хранение в Redis.
+    - Генерация ограничена в первую очередь кредитами — rate limit здесь как защита от abuse,
+      а не монетизация.
+    - Заголовки в ответах rate-limited эндпоинтов: `X-RateLimit-Limit`, `X-RateLimit-Remaining`,
+      `X-RateLimit-Reset` (Unix timestamp).
+
+    ---
+
+    ## Безопасность
+
+    - Provider API keys — только на backend, в клиенте отсутствуют (критерий приёмки MVP).
+    - JWT RS256, refresh rotation, токены на iOS — в Keychain.
+    - Все файлы — через signed URLs (TTL 1 час), bucket приватный.
+    - Изоляция данных по `user_id` на уровне каждого запроса; чужие ресурсы → `404`.
+    - Rate limiting, брутфорс-защита на auth.
+    - Audit logging всех billing-операций (CreditLedger append-only + лог валидаций транзакций).
+    - Шифрование at rest: PostgreSQL и S3 — encrypted volumes/buckets.
+    - Webhook Adapty — верификация через `Adapty-Signature` (shared secret).
+    - Admin API key — только в доверенных admin-инструментах, ротация при компрометации.
+    - `user_id` анонимной регистрации = доступ к аккаунту: хранится только в Keychain, не логируется.
+
+    ---
+
+    ## Push / статусы
+
+    - **v1:** polling — обязателен и достаточен. Клиент может уйти с экрана: статус доступен через
+      `GET /jobs/{id}` / `GET /projects/{id}/jobs`.
+    - **Опционально (за feature-флагом):** APNs push при `dubbing completed`,
+      `voice conversion completed`, `export ready`, `payment failed`.
+      Регистрация device token (`POST /me/push-token`) добавляется при включении пуша, в v1 не обязательна.
+
+    ---
+
+    ## Нефункциональные требования
+
+    | Требование | Целевое значение |
+    |---|---|
+    | P95 latency CRUD-эндпоинтов | < 300 мс |
+    | P95 latency создания job (до 202) | < 500 мс |
+    | Время TTS-генерации (1 блок) | < 15 сек typical |
+    | Время dubbing | зависит от провайдера; `estimated_duration_sec` в job |
+    | Polling-интервал | 2 сек (TTS/VC), 10 сек (dubbing) — отдаётся сервером |
+    | Worker timeout | TTS/VC — 5 мин, dubbing — 60 мин |
+    | Auto-retry провайдерских 5xx | 1 ретрай, прозрачно |
+    | Signed URL TTL | 1 час |
+    | Preview-ассеты retention | 24 часа |
+    | Source-ассеты retention | 30 дней после завершения jobs |
+    | Soft-deleted проекты | физическое удаление через 7 дней |
+    | Jobs в API | 90 дней, потом архив |
+    | Access token TTL | 1 час |
+    | Refresh token TTL | 90 дней, ротация |
+    | Uptime | 99.5% |
+    | Очереди / rate limit / кеши | Redis |
+    | Мониторинг | structured logs, error tracking (Sentry), алерты на рост failed jobs |
+
+    ---
+
+    ## Флоу клиента (iOS)
+
+    Backend не знает про экраны — клиент сам оркеструет вызовы.
+
+    ### Cold Start
+
+    ```
+    App Launch
+      ├── [первый запуск] генерация user_id → Keychain → POST /auth/register
+      ├── POST /auth/refresh        (если access token истёк)
+      ├── GET /me/subscription
+      ├── GET /me/credits
+      └── GET /projects?limit=10    (recent для Home)
+    ```
+
+    `GET /voices` запрашивается лениво при первом входе в любой create-флоу, кеш 1 час.
+
+    ### TTS flow (Quick Create)
+
+    ```
+    Create TTS экран
+      └── GET /voices?feature=tts
+            │
+      [preview]  POST /tts/preview → GET /jobs/{id} (poll) → играем download_url
+            │
+      [generate] POST /tts/generate → 202 { project_id, job }
+            └── GET /jobs/{id} (poll, 2 сек)
+                  └── completed → играем output_asset.download_url
+                        └── [сохранён автоматически — проект уже создан]
+    ```
+
+    ### Voice Changer flow
+
+    ```
+    Voice Changer экран
+      ├── GET /voices?feature=voice_changer
+      ├── запись / выбор файла (локально)
+      ├── POST /voice-changer/upload → { asset_id, upload_url }
+      ├── PUT файла на upload_url      (URLSession background, resume поддерживается)
+      └── POST /voice-changer/convert → 202 { project_id, job }
+            └── GET /jobs/{id} (poll) → completed → preview → export
+    ```
+
+    ### Dubbing flow
+
+    ```
+    Dubbing экран
+      ├── POST /dubbing/upload → upload по presigned URL
+      ├── (опционально) POST /translate/text — показать перевод на подтверждение
+      └── POST /dubbing/start → 202 { project_id, job }
+            └── Job Status экран: GET /jobs/{id} (poll, 10 сек)
+                  ├── пользователь может уйти — job живёт на сервере
+                  ├── возврат: GET /projects/{id}/jobs
+                  └── completed → preview → POST /assets/export (mp4)
+    ```
+
+    ### Project Editor flow
+
+    ```
+    Project Detail
+      └── GET /projects/{id}            (блоки + варианты одним запросом)
+            │
+      [правка]    PATCH /blocks/{id} → is_stale: true
+      [re-render] POST /blocks/{id}/rerender → poll → вариант активирован
+      [варианты]  POST /blocks/{id}/variants → poll
+                    └── Compare: играем A/B → POST /blocks/{id}/select-variant
+      [структура] POST /projects/{id}/blocks, DELETE /blocks/{id},
+                  POST /projects/{id}/blocks/reorder
+            │
+      [сборка]    POST /projects/{id}/render → poll → assembled preview
+      [export]    POST /assets/export → share sheet / save to Files
+    ```
+
+    ### Subscription flow
+
+    ```
+    Paywall
+      ├── GET /me/subscription + GET /me/credits   (текущее состояние)
+      ├── покупка через StoreKit 2 / Adapty SDK (customer_user_id = user_id)
+      ├── [сервер] Adapty webhook → POST /webhooks/adapty → план + кредиты обновлены
+      └── клиент перечитывает GET /me/subscription + GET /me/credits
+            │
+      [альтернатива] POST /billing/validate-ios-purchase → plan + credits сразу в ответе
+      [restore]      StoreKit restore → validate для каждой транзакции (идемпотентно)
+      [history]      GET /billing/history
+    ```
+
+    ### Обработка ошибок на клиенте
+
+    | Ситуация | Поведение клиента |
+    |---|---|
+    | `401 TOKEN_EXPIRED` | Тихий `POST /auth/refresh` и повтор запроса |
+    | `402 INSUFFICIENT_CREDITS` | Paywall с `details.required` |
+    | `400 UNSUPPORTED_FORMAT` / `DURATION_LIMIT_EXCEEDED` | Алерт с `error.message` |
+    | Job `failed` | Показ `error.message`, кнопка retry; кредиты уже возвращены |
+    | Нет сети при polling | Продолжить polling при восстановлении; job не теряется |
+    | `503` при validate purchase | Доступ по последнему известному статусу, retry позже |
+
+servers:
+  - url: https://api.aivoice.app/v1
+
+security:
+  - BearerAuth: []
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Access token — JWT RS256, TTL 1 час. Получается через `/auth/*`.
+        При `401 TOKEN_EXPIRED` клиент делает `POST /auth/refresh` и повторяет запрос.
+    AdminApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Admin-Api-Key
+      description: |
+        Только для `/admin/*`. Хранится на сервере и в доверенных admin-инструментах,
+        никогда не передаётся в мобильное приложение.
+    AdaptySignature:
+      type: apiKey
+      in: header
+      name: Adapty-Signature
+      description: Shared secret для верификации webhook-запросов от Adapty.
+
+  parameters:
+    AppVersion:
+      name: X-App-Version
+      in: header
+      required: true
+      schema:
+        type: string
+        example: "1.0.0"
+      description: Версия приложения
+    LocaleHeader:
+      name: X-Locale
+      in: header
+      required: false
+      schema:
+        type: string
+        example: "ru"
+      description: ISO 639-1 — язык локализации error.message
+
+  headers:
+    RateLimitLimit:
+      schema:
+        type: integer
+      description: Лимит запросов в окне
+    RateLimitRemaining:
+      schema:
+        type: integer
+      description: Оставшиеся запросы
+    RateLimitReset:
+      schema:
+        type: integer
+      description: Unix timestamp, когда освободится первый слот (rolling window)
+
+  responses:
+    BadRequest:
+      description: "Невалидный запрос: VALIDATION_ERROR, TEXT_TOO_LONG, UNSUPPORTED_FORMAT, FILE_TOO_LARGE, DURATION_LIMIT_EXCEEDED, LANGUAGE_NOT_SUPPORTED"
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: "Невалидный или протухший access token. code: TOKEN_EXPIRED → клиент делает refresh и повторяет запрос"
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InsufficientCredits:
+      description: "Недостаточно кредитов. details: { required, balance }. Клиент показывает paywall"
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: INSUFFICIENT_CREDITS
+              message: Недостаточно кредитов для этой операции
+              details:
+                required: 120
+                balance: 40
+    PremiumVoiceRequired:
+      description: "Выбран premium-голос без подписки plus/pro. code: PREMIUM_VOICE_REQUIRED"
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error:
+              code: PREMIUM_VOICE_REQUIRED
+              message: Этот голос доступен только по подписке
+              details: null
+    NotFound:
+      description: Ресурс не найден или принадлежит другому пользователю
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    RateLimited:
+      description: Превышен rate limit / дневной лимит
+      headers:
+        X-RateLimit-Limit:
+          $ref: '#/components/headers/RateLimitLimit'
+        X-RateLimit-Remaining:
+          $ref: '#/components/headers/RateLimitRemaining'
+        X-RateLimit-Reset:
+          $ref: '#/components/headers/RateLimitReset'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InternalError:
+      description: Внутренняя ошибка
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Машиночитаемый стабильный код для логики клиента
+              example: INSUFFICIENT_CREDITS
+            message:
+              type: string
+              description: Локализован по X-Locale, безопасен для показа пользователю as is
+              example: Недостаточно кредитов для этой операции
+            details:
+              nullable: true
+              description: Структурированный контекст или null
+              example: { required: 120, balance: 40 }
+
+    AuthTokens:
+      type: object
+      required: [access_token, refresh_token, expires_in]
+      properties:
+        access_token:
+          type: string
+          description: JWT RS256, TTL 1 час
+          example: "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9..."
+        refresh_token:
+          type: string
+          description: Opaque token, TTL 90 дней, one-time use с ротацией
+          example: "rt_8f14e45fceea167a5a36dedd4bea2543"
+        expires_in:
+          type: integer
+          description: TTL access token в секундах
+          example: 3600
+        is_new_user:
+          type: boolean
+          description: true — аккаунт создан этим запросом (signup-аналитика на клиенте)
+
+    User:
+      type: object
+      required: [id, email, auth_provider, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Для device-регистрации = client-generated user_id (он же customer_user_id в Adapty)
+        email:
+          type: string
+          format: email
+          nullable: true
+          description: null для анонимных (device) пользователей
+          example: null
+        auth_provider:
+          type: string
+          enum: [device, email]
+        created_at:
+          type: string
+          format: date-time
+
+    SubscriptionInfo:
+      type: object
+      required: [plan, status, premium_voices]
+      properties:
+        plan:
+          type: string
+          enum: [free, plus, pro]
+        status:
+          type: string
+          enum: [active, expired, grace_period, canceled]
+          description: grace_period — billing retry от Apple, доступ сохраняется, клиент показывает warning «payment failed»
+        renew_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: null для free
+        premium_voices:
+          type: boolean
+          description: Доступ к premium-голосам (plus/pro)
+
+    CreditsInfo:
+      type: object
+      required: [balance, held, available]
+      properties:
+        balance:
+          type: integer
+          description: Суммарный баланс по CreditLedger. Может быть отрицательным после Apple refund
+          example: 1540
+        held:
+          type: integer
+          description: Зарезервировано под активные jobs
+          example: 120
+        available:
+          type: integer
+          description: balance - held — по нему клиент решает, хватает ли на операцию
+          example: 1420
+        monthly_grant:
+          type: integer
+          nullable: true
+          description: Месячное начисление по плану; null для free
+          example: 1800
+        grant_renews_at:
+          type: string
+          format: date-time
+          nullable: true
+
+    Voice:
+      type: object
+      required: [id, name, language, locale, gender, is_premium, supported_features]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Внутренний id. provider_voice_id наружу не отдаётся
+        name:
+          type: string
+          example: Natalie
+        language:
+          type: string
+          description: ISO 639-1
+          example: en
+        locale:
+          type: string
+          example: en-US
+        gender:
+          type: string
+          enum: [male, female, neutral]
+        styles:
+          type: array
+          items:
+            type: string
+          description: Доступные стили; пустой массив = только дефолтный. Зависят от провайдера
+          example: [narration, promo]
+        preview_url:
+          type: string
+          description: Короткий sample голоса, CDN
+          example: https://cdn.aivoice.app/voices/natalie.mp3
+        is_premium:
+          type: boolean
+          description: true → доступен только на plus/pro, иначе 403 PREMIUM_VOICE_REQUIRED
+        supported_features:
+          type: array
+          items:
+            type: string
+            enum: [tts, voice_changer, dubbing]
+
+    Pauses:
+      type: object
+      description: Паузы блока. before_ms/after_ms применяются при сборке проекта, inline — внутри текста
+      properties:
+        before_ms:
+          type: integer
+          default: 0
+          example: 0
+        after_ms:
+          type: integer
+          default: 0
+          example: 300
+        inline:
+          type: array
+          items:
+            type: object
+            required: [position, duration_ms]
+            properties:
+              position:
+                type: integer
+                description: Символьная позиция в тексте блока
+                example: 42
+              duration_ms:
+                type: integer
+                example: 500
+
+    BlockVariant:
+      type: object
+      required: [id, status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [pending, ready, failed]
+        output_asset_id:
+          type: string
+          format: uuid
+          nullable: true
+        duration:
+          type: number
+          format: float
+          nullable: true
+          description: Секунды
+          example: 3.2
+        settings:
+          type: object
+          description: "Иммутабельный снапшот { text, voice_id, style_id, speed, pitch, pauses } на момент генерации"
+        created_at:
+          type: string
+          format: date-time
+
+    Block:
+      type: object
+      required: [id, order_index, text, voice_id, speed, pitch, is_stale]
+      properties:
+        id:
+          type: string
+          format: uuid
+        order_index:
+          type: integer
+          description: Плотная нумерация с 0
+          example: 0
+        text:
+          type: string
+          maxLength: 2000
+          example: Welcome to the show.
+        voice_id:
+          type: string
+          format: uuid
+        style_id:
+          type: string
+          nullable: true
+          description: Из voice.styles
+          example: narration
+        speed:
+          type: number
+          format: float
+          minimum: 0.5
+          maximum: 2.0
+          default: 1.0
+        pitch:
+          type: integer
+          minimum: -12
+          maximum: 12
+          default: 0
+          description: Полутона
+        pauses:
+          $ref: '#/components/schemas/Pauses'
+        is_stale:
+          type: boolean
+          description: Настройки/текст изменены после генерации активного варианта — нужен re-render
+        active_variant_id:
+          type: string
+          format: uuid
+          nullable: true
+        variants:
+          type: array
+          items:
+            $ref: '#/components/schemas/BlockVariant'
+          description: Максимум 5 последних; старые неактивные удаляются вместе с ассетами
+
+    ProjectSummary:
+      type: object
+      required: [id, type, title, status, is_favorite, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum: [tts, voice_changer, dubbing]
+        title:
+          type: string
+          example: Podcast intro
+        status:
+          type: string
+          enum: [draft, processing, ready, failed]
+          description: "Агрегатный: processing если есть активный job; ready когда есть актуальный output"
+        is_favorite:
+          type: boolean
+        duration:
+          type: number
+          format: float
+          nullable: true
+          description: Длительность итогового результата, сек
+        output_asset_id:
+          type: string
+          format: uuid
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    Project:
+      allOf:
+        - $ref: '#/components/schemas/ProjectSummary'
+        - type: object
+          properties:
+            source_language:
+              type: string
+              nullable: true
+              example: en
+            target_language:
+              type: string
+              nullable: true
+              description: Для dubbing
+            source_asset_id:
+              type: string
+              format: uuid
+              nullable: true
+              description: Входной файл для voice_changer / dubbing
+            blocks:
+              type: array
+              items:
+                $ref: '#/components/schemas/Block'
+              description: Только для type=tts. Максимум 50 блоков
+
+    PronunciationRule:
+      type: object
+      required: [id, term, pronunciation, rule_type, locale, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        term:
+          type: string
+          description: Слово или фраза
+          example: GitHub
+        pronunciation:
+          type: string
+          description: Как читать
+          example: Гитхаб
+        rule_type:
+          type: string
+          enum: [word, brand, acronym, number, date, currency]
+          description: Для number/date/currency задаёт формат чтения класса значений; term — паттерн/пример
+        locale:
+          type: string
+          description: Правило применяется только для голосов этой локали
+          example: ru
+        project_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: null = глобальное правило пользователя. Project-правило перекрывает глобальное при совпадении term + locale
+        created_at:
+          type: string
+          format: date-time
+
+    JobError:
+      type: object
+      nullable: true
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          description: "Машиночитаемый: PROVIDER_TIMEOUT, PROVIDER_FAILED, UNSUPPORTED_FORMAT, ..."
+          example: PROVIDER_TIMEOUT
+        message:
+          type: string
+          description: Человекочитаемый, безопасный для показа в UI. Провайдерские stack traces сюда не попадают
+          example: Генерация заняла слишком много времени. Кредиты возвращены.
+
+    AssetOutput:
+      type: object
+      required: [id, kind, mime_type, download_url]
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum: [source_audio, source_video, output_audio, output_video, preview, export]
+        mime_type:
+          type: string
+          example: audio/mpeg
+        duration:
+          type: number
+          format: float
+          nullable: true
+          description: Секунды
+          example: 42.5
+        size_bytes:
+          type: integer
+          example: 1020400
+        download_url:
+          type: string
+          description: Signed URL, TTL 1 час. Протух → перезапросить GET /assets/{id}
+          example: https://s3.aivoice.app/...signed
+        download_url_expires_at:
+          type: string
+          format: date-time
+
+    Job:
+      type: object
+      required: [id, job_type, status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        job_type:
+          type: string
+          enum: [tts, tts_preview, voice_change, dubbing, block_render, project_render, export, pronunciation_preview]
+        status:
+          type: string
+          enum: [queued, processing, completed, failed]
+        progress:
+          type: integer
+          nullable: true
+          minimum: 0
+          maximum: 100
+          description: Если провайдер отдаёт прогресс; иначе null
+        project_id:
+          type: string
+          format: uuid
+          nullable: true
+        block_id:
+          type: string
+          format: uuid
+          nullable: true
+        variant_id:
+          type: string
+          format: uuid
+          nullable: true
+        poll_interval_sec:
+          type: integer
+          description: "Рекомендуемый интервал polling: 2 (TTS/VC), 10 (dubbing)"
+          example: 2
+        estimated_duration_sec:
+          type: integer
+          nullable: true
+          description: Оценка времени выполнения (dubbing)
+        credits_charged:
+          type: integer
+          nullable: true
+          description: Фактическое списание после завершения; 0 при failed (refund)
+        created_at:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+          nullable: true
+        completed_at:
+          type: string
+          format: date-time
+          nullable: true
+        error:
+          $ref: '#/components/schemas/JobError'
+        output_asset:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/AssetOutput'
+
+    JobAccepted:
+      type: object
+      required: [job]
+      properties:
+        job:
+          $ref: '#/components/schemas/Job'
+        credits_held:
+          type: integer
+          description: Зарезервировано под этот job (оценка)
+          example: 14
+
+    GenerateAccepted:
+      allOf:
+        - $ref: '#/components/schemas/JobAccepted'
+        - type: object
+          required: [project_id]
+          properties:
+            project_id:
+              type: string
+              format: uuid
+            block_id:
+              type: string
+              format: uuid
+            variant_id:
+              type: string
+              format: uuid
+
+    UploadRequest:
+      type: object
+      required: [filename, mime_type, size_bytes]
+      properties:
+        filename:
+          type: string
+          example: recording.m4a
+        mime_type:
+          type: string
+          example: audio/mp4
+        size_bytes:
+          type: integer
+          example: 2400000
+
+    UploadResponse:
+      type: object
+      required: [asset_id, upload_url, expires_at]
+      properties:
+        asset_id:
+          type: string
+          format: uuid
+          description: Asset в статусе awaiting_upload. Не подтверждённые за 24 часа удаляются
+        upload_url:
+          type: string
+          description: Presigned S3 PUT URL, TTL 1 час. Клиент грузит файл напрямую (URLSession background)
+          example: https://s3.aivoice.app/uploads/...presigned
+        expires_at:
+          type: string
+          format: date-time
+
+    LedgerEntry:
+      type: object
+      required: [id, type, amount, source, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        type:
+          type: string
+          enum: [grant, purchase, debit, refund, expire]
+          description: hold-записи в историю не попадают (внутренняя механика)
+        amount:
+          type: integer
+          description: Положительный или отрицательный
+          example: -360
+        source:
+          type: string
+          example: "job:550e8400-e29b-41d4-a716-446655440000"
+        description:
+          type: string
+          example: "Dubbing: Product demo ES"
+        created_at:
+          type: string
+          format: date-time
+
+paths:
+  /auth/register:
+    post:
+      summary: Анонимная регистрация по user_id
+      description: |
+        Основной флоу входа. Клиент генерирует стабильный UUID (`user_id`) при первом запуске,
+        хранит его в Keychain и регистрируется этим запросом.
+
+        **Идемпотентен**: повторный вызов с тем же `user_id` возвращает свежую пару токенов для
+        существующего аккаунта (`is_new_user: false`). Новому пользователю создаётся
+        free Subscription + signup grant 60 кредитов.
+
+        Тот же `user_id` передаётся в Adapty SDK как `customer_user_id` — по нему
+        `POST /webhooks/adapty` находит пользователя при событиях покупок.
+      tags: [Auth]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/AppVersion'
+        - $ref: '#/components/parameters/LocaleHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id]
+              properties:
+                user_id:
+                  type: string
+                  format: uuid
+                  description: Client-generated стабильный UUID, хранится в Keychain
+            example:
+              user_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+      responses:
+        '200':
+          description: Пара токенов (is_new_user = true при первом вызове)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokens'
+        '400':
+          description: user_id не является валидным UUID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: "code: USER_ID_CONFLICT — идентификатор занят email-аккаунтом"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/email/signup:
+    post:
+      summary: Регистрация по email
+      description: |
+        Создание аккаунта + пара токенов сразу (email-верификация в v1 не блокирует вход).
+        Создаётся free Subscription + signup grant 60 кредитов.
+      tags: [Auth]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/AppVersion'
+        - $ref: '#/components/parameters/LocaleHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  minLength: 8
+      responses:
+        '200':
+          description: Пара токенов (is_new_user = true)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokens'
+        '400':
+          description: Невалидный email / пароль короче 8 символов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: "code: EMAIL_ALREADY_EXISTS"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/email/signin:
+    post:
+      summary: Вход по email
+      description: |
+        Брутфорс-защита: 5 неудачных попыток → блок на 15 мин по email+IP (`429`).
+      tags: [Auth]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/AppVersion'
+        - $ref: '#/components/parameters/LocaleHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+      responses:
+        '200':
+          description: Пара токенов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokens'
+        '401':
+          description: "code: INVALID_CREDENTIALS"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/refresh:
+    post:
+      summary: Обновление пары токенов
+      description: |
+        Refresh token — one-time use с ротацией: выдаётся новая пара, старый refresh инвалидируется.
+        Повторное использование уже сротированного refresh token → инвалидация всей цепочки сессии
+        (защита от кражи токена).
+      tags: [Auth]
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/AppVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token:
+                  type: string
+      responses:
+        '200':
+          description: Новая пара токенов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokens'
+        '401':
+          description: "code: INVALID_REFRESH_TOKEN — клиент уводит на re-login"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /auth/logout:
+    post:
+      summary: Logout
+      description: Инвалидирует refresh token текущей сессии.
+      tags: [Auth]
+      responses:
+        '204':
+          description: Сессия завершена
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /me:
+    get:
+      summary: Профиль текущего пользователя
+      tags: [User]
+      responses:
+        '200':
+          description: Профиль
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+              example:
+                id: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+                email: null
+                auth_provider: device
+                created_at: "2026-06-01T10:00:00Z"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    delete:
+      summary: Удаление аккаунта
+      description: |
+        Полное удаление: проекты, ассеты, правила, токены. Требование App Store Review.
+        Подписку в Apple пользователь отменяет сам — клиент показывает напоминание об этом.
+      tags: [User]
+      responses:
+        '204':
+          description: Аккаунт удалён
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /me/subscription:
+    get:
+      summary: Текущая подписка
+      description: |
+        Снапшот подписки. Серверные обновления (purchase, renewal, refund, expiration)
+        приходят через Adapty webhook — клиент просто перечитывает этот эндпоинт.
+      tags: [User]
+      responses:
+        '200':
+          description: Подписка
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionInfo'
+              example:
+                plan: plus
+                status: active
+                renew_at: "2026-07-06T12:00:00Z"
+                premium_voices: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /me/credits:
+    get:
+      summary: Баланс кредитов
+      description: |
+        `available = balance - held` — именно по нему клиент решает, хватает ли на операцию.
+        1 кредит = 1 секунда сгенерированного аудио.
+      tags: [User]
+      responses:
+        '200':
+          description: Баланс
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreditsInfo'
+              example:
+                balance: 1540
+                held: 120
+                available: 1420
+                monthly_grant: 1800
+                grant_renews_at: "2026-07-06T12:00:00Z"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /voices:
+    get:
+      summary: Каталог голосов
+      description: |
+        Каталог для пикера голосов. Premium-голоса помечены `is_premium` — клиент рисует lock,
+        backend валидирует при создании job. Запрашивается лениво при первом входе в create-флоу.
+      tags: [Voices]
+      parameters:
+        - name: language
+          in: query
+          required: false
+          schema:
+            type: string
+            example: en
+          description: Фильтр по ISO 639-1
+        - name: feature
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [tts, voice_changer, dubbing]
+          description: Только голоса с поддержкой фичи
+      responses:
+        '200':
+          description: Каталог
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: max-age=3600
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  voices:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Voice'
+                  languages:
+                    type: array
+                    items:
+                      type: string
+                    description: Все доступные языки
+              example:
+                voices:
+                  - id: "550e8400-e29b-41d4-a716-446655440200"
+                    name: Natalie
+                    language: en
+                    locale: en-US
+                    gender: female
+                    styles: [narration, promo]
+                    preview_url: https://cdn.aivoice.app/voices/natalie.mp3
+                    is_premium: false
+                    supported_features: [tts, dubbing]
+                languages: [en, ru, es, de, fr]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /projects:
+    get:
+      summary: Список проектов (Project Library)
+      tags: [Projects]
+      parameters:
+        - name: type
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [tts, voice_changer, dubbing]
+          description: Фильтр Library
+        - name: search
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Поиск по title
+        - name: favorite
+          in: query
+          required: false
+          schema:
+            type: boolean
+          description: Только избранные
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Курсор пагинации из предыдущего ответа
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+            maximum: 50
+      responses:
+        '200':
+          description: Страница проектов
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  projects:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ProjectSummary'
+                  next_cursor:
+                    type: string
+                    nullable: true
+              example:
+                projects:
+                  - id: "550e8400-e29b-41d4-a716-446655440300"
+                    type: tts
+                    title: Podcast intro
+                    status: ready
+                    is_favorite: false
+                    duration: 42.5
+                    output_asset_id: "550e8400-e29b-41d4-a716-446655440400"
+                    created_at: "2026-06-08T10:00:00Z"
+                    updated_at: "2026-06-09T15:30:00Z"
+                next_cursor: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      summary: Создание пустого проекта
+      description: |
+        Обычно — tts-драфт из редактора. Quick-create флоу с Home идёт через `POST /tts/generate`,
+        который создаёт проект сам.
+      tags: [Projects]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type]
+              properties:
+                type:
+                  type: string
+                  enum: [tts, voice_changer, dubbing]
+                title:
+                  type: string
+                source_language:
+                  type: string
+            example:
+              type: tts
+              title: Podcast intro
+              source_language: en
+      responses:
+        '201':
+          description: Созданный проект
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /projects/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      summary: Проект целиком
+      description: Проект с блоками и вариантами одним запросом — основной запрос экрана Project Detail / Editor.
+      tags: [Projects]
+      responses:
+        '200':
+          description: Проект
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+              example:
+                id: "550e8400-e29b-41d4-a716-446655440300"
+                type: tts
+                title: Podcast intro
+                status: ready
+                is_favorite: false
+                duration: 42.5
+                source_language: en
+                target_language: null
+                source_asset_id: null
+                output_asset_id: "550e8400-e29b-41d4-a716-446655440400"
+                blocks:
+                  - id: "550e8400-e29b-41d4-a716-446655440310"
+                    order_index: 0
+                    text: Welcome to the show.
+                    voice_id: "550e8400-e29b-41d4-a716-446655440200"
+                    style_id: narration
+                    speed: 1.0
+                    pitch: 0
+                    pauses: { before_ms: 0, after_ms: 300, inline: [] }
+                    is_stale: false
+                    active_variant_id: "550e8400-e29b-41d4-a716-446655440320"
+                    variants:
+                      - id: "550e8400-e29b-41d4-a716-446655440320"
+                        status: ready
+                        output_asset_id: "550e8400-e29b-41d4-a716-446655440410"
+                        duration: 3.2
+                        created_at: "2026-06-08T10:05:00Z"
+                created_at: "2026-06-08T10:00:00Z"
+                updated_at: "2026-06-09T15:30:00Z"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      summary: Обновление проекта
+      tags: [Projects]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                is_favorite:
+                  type: boolean
+            example:
+              title: New name
+              is_favorite: true
+      responses:
+        '200':
+          description: Обновлённый проект
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      summary: Удаление проекта (soft delete)
+      description: Ставит `deleted_at`; файлы удаляются из storage через 7 дней (защита от случайного удаления).
+      tags: [Projects]
+      responses:
+        '204':
+          description: Удалён
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /projects/{id}/duplicate:
+    post:
+      summary: Дублирование проекта
+      description: |
+        Копирует проект с блоками и ссылками на готовые ассеты — без перегенерации и без списания
+        кредитов. Title получает суффикс «Copy».
+      tags: [Projects]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '201':
+          description: Новый проект
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /projects/{id}/render:
+    post:
+      summary: Сборка итогового файла проекта
+      description: |
+        Конкатенация output-ассетов активных вариантов всех блоков по `order_index` + паузы
+        `before_ms`/`after_ms`. Склейка на нашей стороне (ffmpeg в worker), провайдер не вызывается →
+        **кредиты не списываются**.
+
+        Результат — Asset `output_audio`, пишется в `project.output_asset_id`.
+        Экспорт и шаринг работают с ним.
+      tags: [Projects]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                force:
+                  type: boolean
+                  default: false
+                  description: Собрать несмотря на stale-блоки (с устаревшим аудио)
+      responses:
+        '202':
+          description: Job project_render принят
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobAccepted'
+              example:
+                job:
+                  id: "550e8400-e29b-41d4-a716-446655440500"
+                  job_type: project_render
+                  status: queued
+                  project_id: "550e8400-e29b-41d4-a716-446655440300"
+                  poll_interval_sec: 2
+                credits_held: 0
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: |
+            code: PROJECT_NOT_RENDERABLE — есть блоки без активного варианта или stale-блоки.
+            details содержит списки проблемных block_ids. Stale — warning: можно повторить с force: true.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: PROJECT_NOT_RENDERABLE
+                  message: Некоторые блоки не сгенерированы или устарели
+                  details:
+                    blocks_without_variant: ["550e8400-e29b-41d4-a716-446655440311"]
+                    stale_blocks: ["550e8400-e29b-41d4-a716-446655440312"]
+
+  /projects/{id}/jobs:
+    get:
+      summary: Jobs проекта
+      description: Список jobs проекта, новые сверху. Используется при возврате на экран статуса.
+      tags: [Jobs]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Список jobs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  jobs:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Job'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /projects/{id}/blocks:
+    post:
+      summary: Добавление блока
+      description: |
+        Генерация не запускается. Поля кроме `text` опциональны — наследуются от предыдущего блока
+        (голос/настройки), чтобы добавление блока не требовало повторного выбора голоса.
+        `after_block_id` — после какого блока вставить; null = в конец.
+      tags: [Blocks]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text:
+                  type: string
+                  maxLength: 2000
+                voice_id:
+                  type: string
+                  format: uuid
+                style_id:
+                  type: string
+                  nullable: true
+                speed:
+                  type: number
+                  format: float
+                  minimum: 0.5
+                  maximum: 2.0
+                pitch:
+                  type: integer
+                  minimum: -12
+                  maximum: 12
+                pauses:
+                  $ref: '#/components/schemas/Pauses'
+                after_block_id:
+                  type: string
+                  format: uuid
+                  nullable: true
+            example:
+              text: Second paragraph.
+              pauses: { before_ms: 200, after_ms: 0, inline: [] }
+              after_block_id: "550e8400-e29b-41d4-a716-446655440310"
+      responses:
+        '201':
+          description: Созданный блок
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Block'
+        '400':
+          description: "code: TEXT_TOO_LONG (> 2000) или BLOCK_LIMIT_EXCEEDED (> 50 блоков)"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /projects/{id}/blocks/reorder:
+    post:
+      summary: Изменение порядка блоков
+      description: |
+        Полный список блоков проекта в новом порядке — одним запросом. Частичный список → `400`.
+      tags: [Blocks]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [block_ids]
+              properties:
+                block_ids:
+                  type: array
+                  items:
+                    type: string
+                    format: uuid
+                  description: Все блоки проекта в новом порядке
+            example:
+              block_ids:
+                - "550e8400-e29b-41d4-a716-446655440312"
+                - "550e8400-e29b-41d4-a716-446655440310"
+                - "550e8400-e29b-41d4-a716-446655440311"
+      responses:
+        '200':
+          description: Проект с новым порядком
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Project'
+        '400':
+          description: Список неполный или содержит чужие блоки
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /blocks/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    patch:
+      summary: Редактирование блока
+      description: |
+        Любое подмножество полей. Если изменения затронули звучание — в ответе `is_stale: true`,
+        клиент показывает индикатор «нужен re-render». Генерация не запускается.
+      tags: [Blocks]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text:
+                  type: string
+                  maxLength: 2000
+                voice_id:
+                  type: string
+                  format: uuid
+                style_id:
+                  type: string
+                  nullable: true
+                speed:
+                  type: number
+                  format: float
+                  minimum: 0.5
+                  maximum: 2.0
+                pitch:
+                  type: integer
+                  minimum: -12
+                  maximum: 12
+                pauses:
+                  $ref: '#/components/schemas/Pauses'
+            example:
+              text: Welcome to the new show.
+              speed: 1.1
+      responses:
+        '200':
+          description: Обновлённый блок
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Block'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      summary: Удаление блока
+      description: Удаляет блок со всеми вариантами. `order_index` остальных уплотняется.
+      tags: [Blocks]
+      responses:
+        '204':
+          description: Удалён
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /blocks/{id}/rerender:
+    post:
+      summary: Перегенерация блока
+      description: |
+        Перегенерация с текущими настройками блока. Создаёт BlockVariant + RenderJob `block_render`;
+        по успеху вариант **автоматически становится активным** (основной флоу
+        «поправил текст → пересобрал»). Pronunciation rules применяются на backend перед отправкой
+        провайдеру.
+      tags: [Blocks]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '202':
+          description: Job принят
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobAccepted'
+              example:
+                job:
+                  id: "550e8400-e29b-41d4-a716-446655440501"
+                  job_type: block_render
+                  status: queued
+                  block_id: "550e8400-e29b-41d4-a716-446655440310"
+                  variant_id: "550e8400-e29b-41d4-a716-446655440321"
+                  poll_interval_sec: 2
+                credits_held: 14
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          $ref: '#/components/responses/InsufficientCredits'
+        '403':
+          $ref: '#/components/responses/PremiumVoiceRequired'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: "code: BLOCK_RENDER_IN_PROGRESS — по блоку уже идёт генерация"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /blocks/{id}/variants:
+    post:
+      summary: Генерация альтернативного варианта
+      description: |
+        Для сценария Compare Variants: генерирует вариант **без** смены активного.
+        Можно передать override настроек поверх текущих настроек блока (другой голос/стиль/скорость).
+        Каждый вариант — отдельная генерация и отдельное списание кредитов.
+      tags: [Blocks]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Все поля опциональны — override поверх настроек блока
+              properties:
+                voice_id:
+                  type: string
+                  format: uuid
+                style_id:
+                  type: string
+                speed:
+                  type: number
+                  format: float
+                pitch:
+                  type: integer
+            example:
+              voice_id: "550e8400-e29b-41d4-a716-446655440201"
+              style_id: promo
+              speed: 1.1
+      responses:
+        '202':
+          description: Job принят (job_type block_render)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobAccepted'
+        '400':
+          description: "code: VARIANT_LIMIT_EXCEEDED — 5 вариантов уже есть, нужно удалить или выбрать"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          $ref: '#/components/responses/InsufficientCredits'
+        '403':
+          $ref: '#/components/responses/PremiumVoiceRequired'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /blocks/{id}/select-variant:
+    post:
+      summary: Выбор финального варианта
+      description: Мгновенно, без генерации. Выбранный вариант становится активным в проекте.
+      tags: [Blocks]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [variant_id]
+              properties:
+                variant_id:
+                  type: string
+                  format: uuid
+      responses:
+        '200':
+          description: Блок с новым active_variant_id
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Block'
+        '400':
+          description: Вариант не ready или принадлежит другому блоку
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /tts/generate:
+    post:
+      summary: Генерация TTS (Quick Create)
+      description: |
+        Основной quick-create флоу с Home: текст → проект с одним блоком → генерация.
+        Если передан `project_id` — блок добавляется в существующий проект.
+        Pronunciation rules применяются на backend перед отправкой провайдеру.
+
+        Списание: hold по оценке `ceil(chars / 15)`, debit по фактической длительности результата.
+      tags: [TTS]
+      parameters:
+        - $ref: '#/components/parameters/LocaleHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text, voice_id]
+              properties:
+                text:
+                  type: string
+                  maxLength: 2000
+                  description: Max 2000 символов (1 блок)
+                voice_id:
+                  type: string
+                  format: uuid
+                  description: Голос из GET /voices
+                style_id:
+                  type: string
+                  nullable: true
+                  description: Из voice.styles
+                language:
+                  type: string
+                  description: Default — язык голоса
+                speed:
+                  type: number
+                  format: float
+                  minimum: 0.5
+                  maximum: 2.0
+                  default: 1.0
+                pitch:
+                  type: integer
+                  minimum: -12
+                  maximum: 12
+                  default: 0
+                project_id:
+                  type: string
+                  format: uuid
+                  nullable: true
+                  description: null → создаётся новый проект
+                title:
+                  type: string
+                  description: Для нового проекта; default — первые слова текста
+            example:
+              text: Welcome to the show. Today we talk about AI voices.
+              voice_id: "550e8400-e29b-41d4-a716-446655440200"
+              style_id: null
+              language: en
+              speed: 1.0
+              pitch: 0
+              project_id: null
+              title: Podcast intro
+      responses:
+        '202':
+          description: Job принят; проект/блок/вариант созданы
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateAccepted'
+              example:
+                project_id: "550e8400-e29b-41d4-a716-446655440300"
+                block_id: "550e8400-e29b-41d4-a716-446655440310"
+                variant_id: "550e8400-e29b-41d4-a716-446655440320"
+                job:
+                  id: "550e8400-e29b-41d4-a716-446655440502"
+                  job_type: tts
+                  status: queued
+                  poll_interval_sec: 2
+                credits_held: 4
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          $ref: '#/components/responses/InsufficientCredits'
+        '403':
+          $ref: '#/components/responses/PremiumVoiceRequired'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /tts/preview:
+    post:
+      summary: Предпрослушка TTS
+      description: |
+        Быстрая предпрослушка до сохранения. **Бесплатно**, лимит в день (free: 20, plus/pro: 200).
+        Результат не привязывается к проекту, ассет живёт 24 часа.
+      tags: [TTS]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text, voice_id]
+              properties:
+                text:
+                  type: string
+                  maxLength: 300
+                  description: Max 300 символов
+                voice_id:
+                  type: string
+                  format: uuid
+                style_id:
+                  type: string
+                  nullable: true
+                language:
+                  type: string
+                speed:
+                  type: number
+                  format: float
+                pitch:
+                  type: integer
+            example:
+              text: Welcome to the show.
+              voice_id: "550e8400-e29b-41d4-a716-446655440200"
+      responses:
+        '202':
+          description: Job tts_preview принят
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobAccepted'
+              example:
+                job:
+                  id: "550e8400-e29b-41d4-a716-446655440503"
+                  job_type: tts_preview
+                  status: queued
+                  poll_interval_sec: 2
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/PremiumVoiceRequired'
+        '429':
+          description: "code: PREVIEW_LIMIT_EXCEEDED — дневной лимит превью исчерпан"
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/RateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+            X-RateLimit-Reset:
+              $ref: '#/components/headers/RateLimitReset'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /voice-changer/upload:
+    post:
+      summary: Presigned URL для загрузки аудио
+      description: |
+        Шаг 1 флоу Voice Changer. Для записи в приложении и для импорта файла — один и тот же флоу.
+        Backend валидирует формат (mp3, wav, m4a) и размер (max 100 MB), создаёт Asset
+        в статусе `awaiting_upload`. Клиент делает `PUT` файла на `upload_url`
+        (URLSession background session — resume поддерживается).
+      tags: [Voice Changer]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadRequest'
+            example:
+              filename: recording.m4a
+              mime_type: audio/mp4
+              size_bytes: 2400000
+      responses:
+        '201':
+          description: Presigned URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadResponse'
+              example:
+                asset_id: "550e8400-e29b-41d4-a716-446655440420"
+                upload_url: https://s3.aivoice.app/uploads/...presigned
+                expires_at: "2026-06-10T13:00:00Z"
+        '400':
+          description: "code: UNSUPPORTED_FORMAT или FILE_TOO_LARGE"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /voice-changer/convert:
+    post:
+      summary: Запуск конвертации голоса
+      description: |
+        Шаг 2: запуск конвертации загруженного аудио в выбранный голос.
+        Backend проверяет, что файл реально загружен (HEAD в S3), извлекает длительность,
+        валидирует лимит (free: 1 мин, plus/pro: 15 мин), создаёт проект `type: voice_changer`.
+        Результат после завершения — в `project.output_asset_id`.
+
+        Списание: длительность входного аудио в секундах.
+      tags: [Voice Changer]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [asset_id, voice_id]
+              properties:
+                asset_id:
+                  type: string
+                  format: uuid
+                  description: Из /voice-changer/upload, после PUT файла
+                voice_id:
+                  type: string
+                  format: uuid
+                  description: Target voice (supported_features содержит voice_changer)
+                title:
+                  type: string
+            example:
+              asset_id: "550e8400-e29b-41d4-a716-446655440420"
+              voice_id: "550e8400-e29b-41d4-a716-446655440200"
+              title: My voice memo
+      responses:
+        '202':
+          description: Job принят; проект создан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateAccepted'
+              example:
+                project_id: "550e8400-e29b-41d4-a716-446655440301"
+                job:
+                  id: "550e8400-e29b-41d4-a716-446655440504"
+                  job_type: voice_change
+                  status: queued
+                  poll_interval_sec: 2
+                credits_held: 95
+        '400':
+          description: |
+            Коды: UPLOAD_NOT_COMPLETED (файл не загружен по presigned URL),
+            UNSUPPORTED_FORMAT (содержимое не аудио),
+            DURATION_LIMIT_EXCEEDED (details: { limit_sec, actual_sec })
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: DURATION_LIMIT_EXCEEDED
+                  message: Файл слишком длинный для вашего плана
+                  details: { limit_sec: 60, actual_sec: 312 }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          $ref: '#/components/responses/InsufficientCredits'
+        '403':
+          $ref: '#/components/responses/PremiumVoiceRequired'
+
+  /dubbing/upload:
+    post:
+      summary: Presigned URL для загрузки аудио/видео
+      description: |
+        Аналогично `/voice-changer/upload`, но принимает и видео.
+        Форматы: mp3, wav, m4a, mp4, mov. Max 500 MB.
+      tags: [Dubbing]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadRequest'
+            example:
+              filename: product_demo.mp4
+              mime_type: video/mp4
+              size_bytes: 184000000
+      responses:
+        '201':
+          description: Presigned URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UploadResponse'
+        '400':
+          description: "code: UNSUPPORTED_FORMAT или FILE_TOO_LARGE"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /dubbing/start:
+    post:
+      summary: Запуск dubbing job
+      description: |
+        Создаёт проект `type: dubbing`. Лимит длительности: free — 5 мин, plus/pro — 30 мин.
+
+        Для видео-входа результат — дублированное видео (`output_video`) + аудиодорожка
+        (`output_audio`); для аудио — только аудио.
+
+        Списание: длительность входного × 2 (перевод + генерация).
+      tags: [Dubbing]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [asset_id, target_language]
+              properties:
+                asset_id:
+                  type: string
+                  format: uuid
+                  description: Загруженный source asset
+                source_language:
+                  type: string
+                  nullable: true
+                  description: null = автоопределение
+                target_language:
+                  type: string
+                  description: ISO 639-1
+                voice_id:
+                  type: string
+                  format: uuid
+                  nullable: true
+                  description: null = провайдер сохраняет характер исходного голоса
+                title:
+                  type: string
+            example:
+              asset_id: "550e8400-e29b-41d4-a716-446655440421"
+              source_language: null
+              target_language: es
+              voice_id: null
+              title: Product demo ES
+      responses:
+        '202':
+          description: Job принят; проект создан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerateAccepted'
+              example:
+                project_id: "550e8400-e29b-41d4-a716-446655440302"
+                job:
+                  id: "550e8400-e29b-41d4-a716-446655440505"
+                  job_type: dubbing
+                  status: queued
+                  poll_interval_sec: 10
+                  estimated_duration_sec: 240
+                credits_held: 360
+        '400':
+          description: "Коды: UPLOAD_NOT_COMPLETED, UNSUPPORTED_FORMAT, DURATION_LIMIT_EXCEEDED, LANGUAGE_NOT_SUPPORTED"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          $ref: '#/components/responses/InsufficientCredits'
+
+  /translate/text:
+    post:
+      summary: Перевод текста
+      description: |
+        Синхронный перевод — перед TTS или для подтверждения текста дубляжа.
+        **Бесплатно**, под rate limit (free: 20 / 24h, plus/pro: 500 / 24h).
+      tags: [Translation]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text, target_language]
+              properties:
+                text:
+                  type: string
+                  maxLength: 5000
+                source_language:
+                  type: string
+                  nullable: true
+                  description: null = автоопределение
+                target_language:
+                  type: string
+                  description: ISO 639-1
+            example:
+              text: Welcome to the show.
+              source_language: null
+              target_language: es
+      responses:
+        '200':
+          description: Перевод
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/RateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+            X-RateLimit-Reset:
+              $ref: '#/components/headers/RateLimitReset'
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [translated_text, target_language]
+                properties:
+                  translated_text:
+                    type: string
+                  detected_source_language:
+                    type: string
+                  target_language:
+                    type: string
+              example:
+                translated_text: Bienvenidos al programa.
+                detected_source_language: en
+                target_language: es
+        '400':
+          description: "code: TEXT_TOO_LONG (> 5000) или LANGUAGE_NOT_SUPPORTED"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Translation provider временно недоступен
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /pronunciation-rules:
+    get:
+      summary: Список правил произношения
+      tags: [Pronunciation]
+      parameters:
+        - name: project_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: "Отсутствует = только глобальные; задан = глобальные + project-правила этого проекта"
+        - name: rule_type
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [word, brand, acronym, number, date, currency]
+      responses:
+        '200':
+          description: Список правил
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rules:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/PronunciationRule'
+              example:
+                rules:
+                  - id: "550e8400-e29b-41d4-a716-446655440600"
+                    term: GitHub
+                    pronunciation: Гитхаб
+                    rule_type: brand
+                    locale: ru
+                    project_id: null
+                    created_at: "2026-06-01T10:00:00Z"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      summary: Создание правила
+      description: |
+        Scope: `project_id = null` → глобальное; иначе только внутри проекта.
+        Project-правило перекрывает глобальное при совпадении term + locale.
+        Лимиты: 500 глобальных, 200 на проект.
+      tags: [Pronunciation]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [term, pronunciation, rule_type, locale]
+              properties:
+                term:
+                  type: string
+                pronunciation:
+                  type: string
+                rule_type:
+                  type: string
+                  enum: [word, brand, acronym, number, date, currency]
+                locale:
+                  type: string
+                project_id:
+                  type: string
+                  format: uuid
+                  nullable: true
+            example:
+              term: GitHub
+              pronunciation: Гитхаб
+              rule_type: brand
+              locale: ru
+              project_id: null
+      responses:
+        '201':
+          description: Созданное правило
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PronunciationRule'
+        '400':
+          description: "code: RULE_LIMIT_EXCEEDED или VALIDATION_ERROR"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: "code: RULE_ALREADY_EXISTS — дубликат term + locale + scope"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /pronunciation-rules/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    patch:
+      summary: Изменение правила
+      description: Принимает `pronunciation` и `rule_type`. `term` и scope не меняются — пересоздать правило.
+      tags: [Pronunciation]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                pronunciation:
+                  type: string
+                rule_type:
+                  type: string
+                  enum: [word, brand, acronym, number, date, currency]
+      responses:
+        '200':
+          description: Обновлённое правило
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PronunciationRule'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      summary: Удаление правила
+      tags: [Pronunciation]
+      responses:
+        '204':
+          description: Удалено
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /pronunciation-rules/preview:
+    post:
+      summary: Предпрослушка правила
+      description: |
+        Озвучка примера с применённым правилом — проверка до сохранения.
+        Правило передаётся в body, сохранять заранее не нужно.
+        **Бесплатно**, лимит в день (free: 10, plus/pro: 100). Ассет живёт 24 часа.
+      tags: [Pronunciation]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [term, pronunciation, locale, voice_id]
+              properties:
+                term:
+                  type: string
+                pronunciation:
+                  type: string
+                locale:
+                  type: string
+                voice_id:
+                  type: string
+                  format: uuid
+                sample_text:
+                  type: string
+                  description: Опционально — по умолчанию короткая фраза с term
+            example:
+              term: GitHub
+              pronunciation: Гитхаб
+              locale: ru
+              voice_id: "550e8400-e29b-41d4-a716-446655440202"
+              sample_text: Загрузите код на GitHub.
+      responses:
+        '202':
+          description: Job pronunciation_preview принят
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobAccepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          description: "code: PREVIEW_LIMIT_EXCEEDED"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /jobs/{id}:
+    get:
+      summary: Статус job (polling)
+      description: |
+        Основной polling-эндпоинт. Формат job единый для всех типов.
+        Рекомендуемый интервал — в `poll_interval_sec`. Клиент может уйти с экрана и вернуться —
+        job живёт на сервере.
+
+        Ошибки генерации приходят здесь в `status: failed` + `error` —
+        кредиты к этому моменту уже возвращены (refund).
+      tags: [Jobs]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Текущее состояние job
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Job'
+              examples:
+                processing:
+                  summary: В обработке
+                  value:
+                    id: "550e8400-e29b-41d4-a716-446655440505"
+                    job_type: dubbing
+                    status: processing
+                    progress: 45
+                    project_id: "550e8400-e29b-41d4-a716-446655440302"
+                    block_id: null
+                    variant_id: null
+                    poll_interval_sec: 10
+                    created_at: "2026-06-10T12:00:00Z"
+                    started_at: "2026-06-10T12:00:05Z"
+                    completed_at: null
+                    error: null
+                    output_asset: null
+                completed:
+                  summary: Завершён
+                  value:
+                    id: "550e8400-e29b-41d4-a716-446655440502"
+                    job_type: tts
+                    status: completed
+                    progress: 100
+                    project_id: "550e8400-e29b-41d4-a716-446655440300"
+                    block_id: "550e8400-e29b-41d4-a716-446655440310"
+                    variant_id: "550e8400-e29b-41d4-a716-446655440320"
+                    completed_at: "2026-06-10T12:00:14Z"
+                    credits_charged: 4
+                    error: null
+                    output_asset:
+                      id: "550e8400-e29b-41d4-a716-446655440410"
+                      kind: output_audio
+                      mime_type: audio/mpeg
+                      duration: 3.8
+                      download_url: https://s3.aivoice.app/...signed
+                failed:
+                  summary: Ошибка (кредиты возвращены)
+                  value:
+                    id: "550e8400-e29b-41d4-a716-446655440506"
+                    job_type: voice_change
+                    status: failed
+                    error:
+                      code: PROVIDER_TIMEOUT
+                      message: Генерация заняла слишком много времени. Кредиты возвращены.
+                    credits_charged: 0
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /assets/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    get:
+      summary: Метаданные ассета + signed URL
+      description: |
+        Каждый вызов выдаёт свежий signed URL (TTL 1 час). Протух → просто перезапросить.
+      tags: [Assets]
+      responses:
+        '200':
+          description: Ассет
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssetOutput'
+              example:
+                id: "550e8400-e29b-41d4-a716-446655440400"
+                kind: output_audio
+                mime_type: audio/mpeg
+                duration: 42.5
+                size_bytes: 1020400
+                download_url: https://s3.aivoice.app/...signed
+                download_url_expires_at: "2026-06-10T13:00:00Z"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      summary: Удаление ассета
+      description: Например, исходной записи. Нельзя удалить ассет активного варианта.
+      tags: [Assets]
+      responses:
+        '204':
+          description: Удалён
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: "code: ASSET_IN_USE — ассет используется активным вариантом"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /assets/export:
+    post:
+      summary: Экспорт ассета в нужном формате
+      description: |
+        Если формат совпадает с исходным — сразу `200` с download_url.
+        Нужна конвертация (mp3 → wav и т.п.) — `202` с export job; по завершении
+        `output_asset.download_url` — готовый файл. Экспорт бесплатный.
+
+        `mp4` — только для dubbing-видео.
+      tags: [Assets]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [asset_id, format]
+              properties:
+                asset_id:
+                  type: string
+                  format: uuid
+                format:
+                  type: string
+                  enum: [mp3, wav, mp4]
+            example:
+              asset_id: "550e8400-e29b-41d4-a716-446655440400"
+              format: wav
+      responses:
+        '200':
+          description: Формат совпадает — прямая ссылка без конвертации
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [download_url]
+                properties:
+                  download_url:
+                    type: string
+                  download_url_expires_at:
+                    type: string
+                    format: date-time
+        '202':
+          description: Нужна конвертация — export job
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JobAccepted'
+              example:
+                job:
+                  id: "550e8400-e29b-41d4-a716-446655440507"
+                  job_type: export
+                  status: queued
+                  poll_interval_sec: 2
+                credits_held: 0
+        '400':
+          description: "code: FORMAT_NOT_AVAILABLE — например, mp4 для аудио-проекта"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /billing/validate-ios-purchase:
+    post:
+      summary: Валидация StoreKit 2 транзакции
+      description: |
+        Верификация через Apple App Store Server API. Вызывается после покупки и при restore
+        purchases (для каждой транзакции).
+
+        **Идемпотентен** — повторная отправка той же транзакции не дублирует начисления:
+        подписки — по `original_transaction_id + period`, credit packs — по `transaction_id`.
+
+        Подписка → обновление Subscription + месячный grant кредитов.
+        Credit pack (consumable) → запись `purchase` в CreditLedger (не сгорают).
+      tags: [Billing]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [transaction_id]
+              properties:
+                transaction_id:
+                  type: string
+                  description: StoreKit 2 transaction id
+            example:
+              transaction_id: "2000000123456789"
+      responses:
+        '200':
+          description: Результат валидации (включая невалидные транзакции)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [is_valid]
+                properties:
+                  is_valid:
+                    type: boolean
+                  product_id:
+                    type: string
+                  subscription:
+                    $ref: '#/components/schemas/SubscriptionInfo'
+                  credits:
+                    $ref: '#/components/schemas/CreditsInfo'
+                  reason:
+                    type: string
+                    description: Причина при is_valid = false
+              examples:
+                valid:
+                  summary: Валидная подписка
+                  value:
+                    is_valid: true
+                    product_id: com.aivoice.plus.monthly
+                    subscription:
+                      plan: plus
+                      status: active
+                      renew_at: "2026-07-10T12:00:00Z"
+                      premium_voices: true
+                    credits:
+                      balance: 1860
+                      held: 0
+                      available: 1860
+                invalid:
+                  summary: Невалидная транзакция
+                  value:
+                    is_valid: false
+                    reason: transaction_expired
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: |
+            code: APPLE_API_UNAVAILABLE — клиент ретраит позже,
+            доступ по последнему известному статусу подписки.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /billing/history:
+    get:
+      summary: История операций с кредитами
+      description: |
+        Записи CreditLedger: grant / purchase / debit / refund / expire.
+        `hold`-записи не попадают (внутренняя механика).
+      tags: [Billing]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 20
+            maximum: 50
+      responses:
+        '200':
+          description: Страница истории
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/LedgerEntry'
+                  next_cursor:
+                    type: string
+                    nullable: true
+              example:
+                entries:
+                  - id: "550e8400-e29b-41d4-a716-446655440700"
+                    type: debit
+                    amount: -360
+                    source: "job:550e8400-e29b-41d4-a716-446655440505"
+                    description: "Dubbing: Product demo ES"
+                    created_at: "2026-06-10T12:04:00Z"
+                  - id: "550e8400-e29b-41d4-a716-446655440701"
+                    type: grant
+                    amount: 1800
+                    source: subscription_renewal
+                    description: Monthly Plus credits
+                    created_at: "2026-06-06T12:00:00Z"
+                next_cursor: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /webhooks/adapty:
+    post:
+      summary: Adapty webhook — события покупок
+      description: |
+        Основной серверный путь пополнения кредитов и обновления подписки.
+        Пользователь находится по `customer_user_id` (= `user_id` из `POST /auth/register`).
+
+        Обработка по `event_type`:
+        - `subscription_initial_purchase` / `subscription_renewed` / `trial_converted` →
+          обновление Subscription + месячный grant кредитов;
+        - `non_subscription_purchase` → начисление credit pack;
+        - `subscription_expired` / `subscription_refunded` → план сбрасывается на free;
+        - остальные типы — игнорируются (`status: ignored`).
+
+        **Идемпотентность** по `event_id` — ретраи Adapty не дублируют начисления.
+        Возвращает `200` для любого корректно подписанного запроса, включая неизвестные
+        типы событий и неизвестных пользователей — требование retry-механики Adapty.
+      tags: [Webhooks]
+      security:
+        - AdaptySignature: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [event_type, customer_user_id]
+              additionalProperties: true
+              properties:
+                event_type:
+                  type: string
+                  example: subscription_initial_purchase
+                  description: Тип события Adapty
+                event_id:
+                  type: string
+                  description: Ключ идемпотентности
+                  example: evt-123
+                customer_user_id:
+                  type: string
+                  description: = user_id регистрации; по нему находится пользователь
+                  example: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+                vendor_product_id:
+                  type: string
+                  description: Product ID подписки или credit pack
+                  example: com.aivoice.plus.monthly
+                expires_at:
+                  type: string
+                  format: date-time
+                  nullable: true
+                  description: Для подписок — конец оплаченного периода
+      responses:
+        '200':
+          description: Событие принято (включая ignored / user_not_found)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok, ignored, user_not_found]
+              example:
+                status: ok
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: "code: INVALID_SIGNATURE — невалидная Adapty-Signature"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/users/credits:
+    post:
+      summary: Начисление кредитов пользователю (admin)
+      description: |
+        Ручное начисление кредитов пользователю по `user_id` — поддержка, акции, компенсации.
+
+        Доступен только с `X-Admin-Api-Key`; никогда не вызывается из мобильного приложения.
+        Начисление пишется в CreditLedger с `source: admin_adjustment` и видно пользователю
+        в `GET /billing/history`.
+      tags: [Admin]
+      security:
+        - AdminApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, amount]
+              properties:
+                user_id:
+                  type: string
+                  format: uuid
+                  description: Идентификатор пользователя
+                amount:
+                  type: integer
+                  minimum: 1
+                  description: Кредиты к начислению
+                reason:
+                  type: string
+                  description: Попадает в description записи ledger
+            example:
+              user_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+              amount: 500
+              reason: Компенсация за сбой
+      responses:
+        '200':
+          description: Обновлённый баланс пользователя
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id, credits]
+                properties:
+                  user_id:
+                    type: string
+                    format: uuid
+                  credits:
+                    $ref: '#/components/schemas/CreditsInfo'
+              example:
+                user_id: "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+                credits:
+                  balance: 560
+                  held: 0
+                  available: 560
+                  monthly_grant: null
+                  grant_renews_at: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          description: Отсутствует или невалидный X-Admin-Api-Key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+tags:
+  - name: Auth
+    description: |
+      Авторизация: анонимная регистрация по user_id (основной путь) и Email (опциональный).
+
+      `POST /auth/register` — идемпотентная регистрация по client-generated UUID (Keychain),
+      тот же идентификатор уходит в Adapty как customer_user_id.
+      Access token — JWT RS256, TTL 1 час. Refresh token — opaque, TTL 90 дней,
+      one-time use с ротацией (повторное использование сротированного токена инвалидирует сессию).
+      Оба хранятся в Keychain. Новому пользователю создаётся free Subscription + 60 кредитов.
+  - name: User
+    description: |
+      Профиль, подписка, кредиты.
+
+      `GET /me/credits` — available = balance - held, по нему клиент решает хватает ли на операцию.
+      `DELETE /me` — полное удаление аккаунта (требование App Store Review).
+  - name: Voices
+    description: |
+      Каталог голосов AI-провайдера. Запрашивается лениво при входе в create-флоу, кеш 1 час.
+      Premium-голоса валидируются на backend при создании job (403 PREMIUM_VOICE_REQUIRED).
+  - name: Projects
+    description: |
+      Project Library и проекты. Типы: tts (контент в блоках), voice_changer, dubbing
+      (результат в output_asset_id). Удаление — soft delete, файлы стираются через 7 дней.
+      `POST /projects/{id}/render` — бесплатная сборка итогового файла из активных вариантов блоков.
+  - name: Blocks
+    description: |
+      Поблочный редактор TTS-проектов. CRUD мгновенный; правка делает блок stale,
+      генерация — только явным rerender (автоактивация варианта) или variants (без автоактивации,
+      для Compare Variants → select-variant). Лимиты: 2000 символов, 50 блоков, 5 вариантов.
+  - name: TTS
+    description: |
+      Quick Create: `POST /tts/generate` создаёт проект+блок+вариант+job одним запросом.
+      `POST /tts/preview` — бесплатная предпрослушка (300 символов, дневной лимит, ассет 24 часа).
+      Pronunciation rules применяются на backend перед отправкой провайдеру.
+  - name: Voice Changer
+    description: |
+      Двухшаговый флоу: upload (presigned S3 URL, background resume) → convert (job).
+      Форматы mp3/wav/m4a, max 100 MB. Длительность: free 1 мин, plus/pro 15 мин.
+      Списание — длительность входного аудио.
+  - name: Dubbing
+    description: |
+      Двухшаговый флоу: upload (аудио/видео, max 500 MB) → start (job, poll 10 сек).
+      Длительность: free 5 мин, plus/pro 30 мин. Списание — длительность × 2.
+      Видео-вход → дублированное видео + аудиодорожка.
+  - name: Translation
+    description: |
+      Синхронный перевод текста перед TTS или для подтверждения дубляжа.
+      Бесплатно, rate limit: free 20 / 24h, plus/pro 500 / 24h.
+  - name: Pronunciation
+    description: |
+      CRUD правил произношения (word, brand, acronym, number, date, currency).
+      Scope: глобальные и project-правила (project перекрывает global при совпадении term+locale).
+      Применяются на backend при генерации. Preview — бесплатная озвучка примера до сохранения.
+  - name: Jobs
+    description: |
+      Polling статусов асинхронных задач (v1 — без push). `poll_interval_sec` отдаётся сервером.
+      Failed job = кредиты уже возвращены, error.message безопасен для показа в UI.
+      Jobs старше 90 дней архивируются.
+  - name: Assets
+    description: |
+      Файлы: скачивание только через signed URLs (TTL 1 час).
+      Export: формат совпадает → сразу ссылка (200); конвертация → export job (202). Бесплатно.
+      Retention: preview 24h, source 30 дней, output — пока жив проект.
+  - name: Billing
+    description: |
+      Валидация StoreKit 2 транзакций через Apple App Store Server API (идемпотентно).
+      Основной серверный путь обновления покупок — Adapty webhook (`POST /webhooks/adapty`).
+      Restore purchases = повторный validate для каждой транзакции, отдельный эндпоинт не нужен.
+      `402 INSUFFICIENT_CREDITS` на любой генерации → paywall.
+  - name: Webhooks
+    description: |
+      Входящие webhook-события от внешних сервисов.
+
+      `POST /webhooks/adapty` — события покупок от Adapty (подписки, credit packs, refund/expire).
+      Верификация через `Adapty-Signature`, JWT не используется. Пользователь находится по
+      `customer_user_id` (= user_id регистрации). Идемпотентность по `event_id`.
+  - name: Admin
+    description: |
+      Административные эндпоинты. Auth — `X-Admin-Api-Key`; никогда не вызываются из
+      мобильного приложения, только из доверенных admin-инструментов.
+
+      `POST /admin/users/credits` — ручное начисление кредитов (поддержка, акции, компенсации).

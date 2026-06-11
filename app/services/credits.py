@@ -1,0 +1,169 @@
+"""Credit economy: 1 credit = 1 second of generated audio (rounded up).
+
+Lifecycle per job:
+  create  -> hold row (negative, excluded from balance)
+  success -> hold row converted to debit with the actual amount
+  failure -> hold row converted to debit + compensating refund row (net 0)
+"""
+
+import math
+from datetime import datetime, timezone
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.errors import insufficient_credits
+from app.models import CreditLedger, Subscription
+
+
+def estimate_tts_cost(text: str) -> int:
+    return max(1, math.ceil(len(text) / 15))
+
+
+def estimate_duration_cost(duration_sec: float, multiplier: int = 1) -> int:
+    return max(1, math.ceil(duration_sec) * multiplier)
+
+
+async def get_balance(db: AsyncSession, user_id: str) -> tuple[int, int]:
+    """Returns (balance, held). balance excludes hold rows; held is the
+    positive sum reserved by active holds."""
+    balance = (
+        await db.execute(
+            select(func.coalesce(func.sum(CreditLedger.amount), 0)).where(
+                CreditLedger.user_id == user_id, CreditLedger.type != "hold"
+            )
+        )
+    ).scalar_one()
+    held = (
+        await db.execute(
+            select(func.coalesce(func.sum(CreditLedger.amount), 0)).where(
+                CreditLedger.user_id == user_id, CreditLedger.type == "hold"
+            )
+        )
+    ).scalar_one()
+    return int(balance), int(-held)
+
+
+async def require_and_hold(
+    db: AsyncSession, user_id: str, amount: int, job_id: str, description: str
+) -> CreditLedger:
+    """Validates available credits and reserves the estimate. Raises 402."""
+    balance, held = await get_balance(db, user_id)
+    available = balance - held
+    if available < amount:
+        raise insufficient_credits(required=amount, balance=available)
+    hold = CreditLedger(
+        user_id=user_id,
+        type="hold",
+        amount=-amount,
+        source=f"job:{job_id}",
+        description=description,
+        render_job_id=job_id,
+    )
+    db.add(hold)
+    return hold
+
+
+async def _find_hold(db: AsyncSession, job_id: str) -> CreditLedger | None:
+    return (
+        await db.execute(
+            select(CreditLedger).where(
+                CreditLedger.render_job_id == job_id, CreditLedger.type == "hold"
+            )
+        )
+    ).scalar_one_or_none()
+
+
+async def settle_success(db: AsyncSession, job_id: str, actual_amount: int) -> int:
+    """Converts the hold into a debit with the actual amount. Returns charged."""
+    hold = await _find_hold(db, job_id)
+    if hold is None:
+        return 0
+    hold.type = "debit"
+    hold.amount = -actual_amount
+    return actual_amount
+
+
+async def settle_failure(db: AsyncSession, job_id: str) -> None:
+    """Releases the hold: debit + compensating refund (net 0, audit-visible)."""
+    hold = await _find_hold(db, job_id)
+    if hold is None:
+        return
+    amount = -hold.amount
+    hold.type = "debit"
+    db.add(
+        CreditLedger(
+            user_id=hold.user_id,
+            type="refund",
+            amount=amount,
+            source=hold.source,
+            description="Возврат за неудавшуюся генерацию",
+            render_job_id=job_id,
+        )
+    )
+
+
+async def grant(
+    db: AsyncSession, user_id: str, amount: int, source: str, description: str,
+    entry_type: str = "grant",
+) -> None:
+    db.add(
+        CreditLedger(
+            user_id=user_id, type=entry_type, amount=amount,
+            source=source, description=description,
+        )
+    )
+
+
+async def get_subscription(db: AsyncSession, user_id: str) -> Subscription:
+    sub = (
+        await db.execute(select(Subscription).where(Subscription.user_id == user_id))
+    ).scalar_one_or_none()
+    if sub is None:  # should not happen — created on signup
+        sub = Subscription(user_id=user_id)
+        db.add(sub)
+        await db.flush()
+    # lazily expire a lapsed paid plan
+    if sub.plan != "free" and sub.renew_at and sub.renew_at < datetime.now(timezone.utc).replace(tzinfo=None):
+        if sub.status == "active":
+            sub.status = "expired"
+    return sub
+
+
+def monthly_grant_for(plan: str) -> int | None:
+    return settings.plan_monthly_grant.get(plan)
+
+
+async def apply_product(
+    db: AsyncSession,
+    user_id: str,
+    product_id: str,
+    *,
+    expires_at: datetime | None,
+    original_transaction_id: str | None = None,
+) -> bool:
+    """Applies a purchased product: subscription -> plan + monthly grant,
+    credit pack -> purchase entry. Returns False for unknown products.
+    Idempotency is the caller's responsibility (ProcessedTransaction)."""
+    if product_id in settings.subscription_products:
+        plan = settings.subscription_products[product_id]
+        sub = await get_subscription(db, user_id)
+        sub.plan = plan
+        sub.status = "active"
+        if original_transaction_id:
+            sub.original_transaction_id = original_transaction_id
+        sub.renew_at = expires_at
+        monthly = monthly_grant_for(plan) or 0
+        await grant(
+            db, user_id, monthly, "subscription_renewal", f"Monthly {plan.capitalize()} credits"
+        )
+        return True
+    if product_id in settings.credit_pack_products:
+        amount = settings.credit_pack_products[product_id]
+        await grant(
+            db, user_id, amount, f"credit_pack_{amount}", f"Credit pack +{amount}",
+            entry_type="purchase",
+        )
+        return True
+    return False

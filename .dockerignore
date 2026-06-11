@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual env
+.venv/
+venv/
+env/
+
+# Dev data — never bake into image
+*.db
+*.db-shm
+*.db-wal
+storage/
+*.log
+
+# Secrets
+.env
+*.pem
+
+# Tests
+tests/
+
+# Editor / OS
+.vscode/
+.idea/
+*.DS_Store
+Thumbs.db
+
+# Docker build metadata (not the entrypoint — that's needed inside the image)
+Dockerfile
+docker-compose*.yml
+.dockerignore
