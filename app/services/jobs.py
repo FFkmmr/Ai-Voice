@@ -266,8 +266,9 @@ async def _process_tts_like(db: AsyncSession, job: RenderJob) -> None:
 async def _process_voice_change(db: AsyncSession, job: RenderJob) -> None:
     p = job.params_json
     voice = await _voice_for(db, p["voice_id"])
+    vc_id = voice.vc_voice_id or voice.provider_voice_id  # fallback for MockProvider / missing mapping
     source = await _source_audio(db, job)
-    result = await get_provider().convert_voice(source, p["source_duration"], voice.provider_voice_id)
+    result = await get_provider().convert_voice(source, p["source_duration"], vc_id)
     job.provider_job_id = result.provider_job_id
     job.progress = 100
     asset = await _save_result(db, job, result)

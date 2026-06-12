@@ -47,7 +47,7 @@ submit → poll → fetch). Ключ убран → `MockProvider` (играбе
 | Фича | Модель (env) | Статус |
 |---|---|---|
 | TTS | `FAL_SPEECH_MODEL` = `fal-ai/minimax/speech-02-turbo` | работает (mp3, duration от модели) |
-| Voice Changer | `FAL_REFINE_MODEL` = `fal-ai/ace-step/audio-to-audio` | работает (исходник загружается в fal CDN) |
+| Voice Changer | `FAL_VC_MODEL` = `fal-ai/elevenlabs/voice-changer` | работает (speech-to-speech, голос из ElevenLabs каталога) |
 | Dubbing | `FAL_DUBBING_MODEL` = `fal-ai/elevenlabs/dubbing` | работает; аудио и видео, auto-detect исходного языка, голоса сохраняются (voice_id игнорируется) |
 | Translation | `FAL_TEXT_MODEL` = `openrouter/router` + `FAL_TRANSLATE_LLM` = `google/gemini-2.5-flash` | работает; LLM-перевод с автоопределением языка |
 | Music | `FAL_MUSIC_MODEL` = `fal-ai/minimax-music` | зарезервирована, эндпоинтов пока нет |

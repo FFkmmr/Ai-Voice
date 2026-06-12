@@ -104,7 +104,8 @@ class Voice(Base):
     __tablename__ = "voices"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    provider_voice_id: Mapped[str] = mapped_column(String(128))  # never exposed to client
+    provider_voice_id: Mapped[str] = mapped_column(String(128))  # minimax voice id for TTS
+    vc_voice_id: Mapped[str | None] = mapped_column(String(128), nullable=True)  # ElevenLabs voice name for voice changer
     name: Mapped[str] = mapped_column(String(64))
     language: Mapped[str] = mapped_column(String(8), index=True)
     locale: Mapped[str] = mapped_column(String(16))

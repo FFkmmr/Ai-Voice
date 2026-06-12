@@ -245,14 +245,16 @@ class FalProvider:
     async def convert_voice(
         self, source: AudioSource | None, source_duration_sec: float, provider_voice_id: str,
     ) -> ProviderResult:
+        """ElevenLabs voice changer: same speech, different speaker voice.
+        provider_voice_id here is the ElevenLabs voice name (e.g. 'Rachel')."""
         if source is None:
             raise ProviderError("voice changer requires source audio")
-        payload = {
+        payload: dict = {
             "audio_url": await self._upload_source(source),
-            "original_tags": "voice recording, speech",
-            "tags": provider_voice_id.replace("_", " ").lower() + " voice, speech",
+            "voice": provider_voice_id,
+            "output_format": "mp3_44100_128",
         }
-        result = await self._run(settings.fal_refine_model, payload)
+        result = await self._run(settings.fal_vc_model, payload)
         data, mime, ext = await self._download(self._audio_url(result))
         return ProviderResult(
             provider_job_id=f"fal-vc-{uuid.uuid4().hex[:12]}",
