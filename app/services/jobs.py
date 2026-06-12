@@ -32,7 +32,7 @@ from app.models import (
     new_uuid,
 )
 from app.services import audio, credits, pronunciation, storage
-from app.services.provider import get_provider
+from app.services.provider import AudioSource, ProviderError, ProviderResult, get_provider
 
 log = logging.getLogger("aivoice.jobs")
 
@@ -49,10 +49,24 @@ def _use_redis() -> bool:
     return bool(settings.redis_url)
 
 
+_BRPOP_TIMEOUT = 5
+_SOCKET_TIMEOUT = _BRPOP_TIMEOUT + 5  # must exceed brpop timeout
+
+_redis_sync_client = None
+
+
 def _get_redis_sync():
-    """Sync Redis client for blocking BRPOP inside a thread."""
-    import redis as redis_lib
-    return redis_lib.from_url(settings.redis_url, decode_responses=True)
+    """Sync Redis client reused across calls; socket_timeout exceeds brpop timeout."""
+    global _redis_sync_client
+    if _redis_sync_client is None:
+        import redis as redis_lib
+        _redis_sync_client = redis_lib.from_url(
+            settings.redis_url,
+            decode_responses=True,
+            socket_timeout=_SOCKET_TIMEOUT,
+            socket_connect_timeout=10,
+        )
+    return _redis_sync_client
 
 
 def enqueue(job_id: str) -> None:
@@ -69,7 +83,7 @@ async def _redis_dequeue() -> str:
     loop = asyncio.get_running_loop()
     while True:
         result = await loop.run_in_executor(
-            None, lambda: _get_redis_sync().brpop(_REDIS_QUEUE_KEY, timeout=5)
+            None, lambda: _get_redis_sync().brpop(_REDIS_QUEUE_KEY, timeout=_BRPOP_TIMEOUT)
         )
         if result is not None:
             _, job_id = result
@@ -96,6 +110,8 @@ async def _worker_loop(idx: int) -> None:
                 raise
             except Exception:
                 log.exception("worker %s: Redis dequeue error, retrying in 2s", idx)
+                global _redis_sync_client
+                _redis_sync_client = None  # force reconnect on next attempt
                 await asyncio.sleep(2)
                 continue
         else:
@@ -118,6 +134,10 @@ async def _worker_loop(idx: int) -> None:
                                        "Генерация заняла слишком много времени. Кредиты возвращены.")
                 except JobFailure as exc:
                     await _finish_fail(db, job, exc.code, exc.message)
+                except ProviderError:
+                    log.exception("job %s provider error", job_id)
+                    await _finish_fail(db, job, "PROVIDER_FAILED",
+                                       "Сервис генерации временно недоступен. Кредиты возвращены.")
                 except Exception:
                     log.exception("job %s failed", job_id)
                     await _finish_fail(db, job, "PROVIDER_FAILED",
@@ -153,23 +173,49 @@ async def _process(db: AsyncSession, job: RenderJob) -> None:
 
 
 async def _save_output_asset(
-    db: AsyncSession, job: RenderJob, wav: bytes, duration: float,
-    kind: str = "output_audio",
+    db: AsyncSession, job: RenderJob, data: bytes, duration: float,
+    kind: str = "output_audio", mime_type: str = "audio/wav", ext: str = ".wav",
 ) -> Asset:
     asset_id = new_uuid()
-    path = storage.allocate_path(asset_id, ".wav")
-    size = storage.save_bytes(path, wav)
+    path = storage.allocate_path(asset_id, ext)
+    size = storage.save_bytes(path, data)
+    if duration <= 0:  # provider did not report duration — probe the saved file
+        duration = audio.probe_duration(storage.abs_path(path), size)
     expires = None
     if kind == "preview":
         expires = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=24)
     asset = Asset(
         id=asset_id, user_id=job.user_id, project_id=job.project_id,
-        kind=kind, mime_type="audio/wav", storage_path=path,
+        kind=kind, mime_type=mime_type, storage_path=path,
         duration=duration, size_bytes=size, status="ready", expires_at=expires,
     )
     db.add(asset)
     job.output_asset_id = asset_id
     return asset
+
+
+def _save_result(db: AsyncSession, job: RenderJob, result: ProviderResult, kind: str = "output_audio"):
+    if kind == "output_audio" and result.mime_type.startswith("video/"):
+        kind = "output_video"  # dubbing of a video returns a dubbed video
+    return _save_output_asset(
+        db, job, result.audio_bytes, result.duration_sec,
+        kind=kind, mime_type=result.mime_type, ext=result.ext,
+    )
+
+
+async def _source_audio(db: AsyncSession, job: RenderJob) -> AudioSource:
+    """Source audio for voice change / dubbing, with a signed URL for providers
+    that can fetch it directly."""
+    asset_id = job.params_json.get("source_asset_id")
+    asset = await db.get(Asset, asset_id) if asset_id else None
+    if asset is None or not storage.exists(asset.storage_path):
+        raise JobFailure("ASSET_MISSING", "Исходный файл не найден, загрузите заново")
+    url, _ = storage.download_url(asset)
+    return AudioSource(
+        data=storage.read_bytes(asset.storage_path),
+        mime_type=asset.mime_type,
+        public_url=url,
+    )
 
 
 async def _voice_for(db: AsyncSession, voice_id: str) -> Voice:
@@ -202,7 +248,7 @@ async def _process_tts_like(db: AsyncSession, job: RenderJob) -> None:
     job.progress = 100
 
     kind = "preview" if job.job_type in ("tts_preview", "pronunciation_preview") else "output_audio"
-    asset = await _save_output_asset(db, job, result.audio_wav, result.duration_sec, kind=kind)
+    asset = await _save_result(db, job, result, kind=kind)
 
     if job.variant_id:
         variant = await db.get(BlockVariant, job.variant_id)
@@ -210,7 +256,7 @@ async def _process_tts_like(db: AsyncSession, job: RenderJob) -> None:
             variant.status = "ready"
             variant.provider_job_id = result.provider_job_id
             variant.output_asset_id = asset.id
-            variant.duration = result.duration_sec
+            variant.duration = asset.duration
             if job.params_json.get("auto_activate") and job.block_id:
                 block = await db.get(ProjectBlock, job.block_id)
                 if block is not None:
@@ -220,10 +266,11 @@ async def _process_tts_like(db: AsyncSession, job: RenderJob) -> None:
 async def _process_voice_change(db: AsyncSession, job: RenderJob) -> None:
     p = job.params_json
     voice = await _voice_for(db, p["voice_id"])
-    result = await get_provider().convert_voice(p["source_duration"], voice.provider_voice_id)
+    source = await _source_audio(db, job)
+    result = await get_provider().convert_voice(source, p["source_duration"], voice.provider_voice_id)
     job.provider_job_id = result.provider_job_id
     job.progress = 100
-    asset = await _save_output_asset(db, job, result.audio_wav, result.duration_sec)
+    asset = await _save_result(db, job, result)
     await _attach_project_output(db, job, asset)
 
 
@@ -232,16 +279,22 @@ async def _process_dubbing(db: AsyncSession, job: RenderJob) -> None:
     provider_voice = None
     if p.get("voice_id"):
         provider_voice = (await _voice_for(db, p["voice_id"])).provider_voice_id
-    result = await get_provider().dub(p["source_duration"], p["target_language"], provider_voice)
+    source = await _source_audio(db, job)
+    result = await get_provider().dub(
+        source, p["source_duration"], p["target_language"], provider_voice,
+        source_language=p.get("source_language"),
+    )
     job.provider_job_id = result.provider_job_id
     job.progress = 100
-    asset = await _save_output_asset(db, job, result.audio_wav, result.duration_sec)
+    asset = await _save_result(db, job, result)
     await _attach_project_output(db, job, asset)
 
 
 async def _process_project_render(db: AsyncSession, job: RenderJob) -> None:
     """Concatenate active-variant audio of all blocks (order_index) with pauses.
-    Local stitching, no provider, no credits."""
+    Local stitching, no provider, no credits.
+    force=True skips stale blocks (uses their existing audio as-is)."""
+    force = job.params_json.get("force", False)
     blocks = list(
         (
             await db.execute(
@@ -257,9 +310,13 @@ async def _process_project_render(db: AsyncSession, job: RenderJob) -> None:
             raise JobFailure("PROJECT_NOT_RENDERABLE", "Не все блоки сгенерированы")
         variant = await db.get(BlockVariant, block.active_variant_id)
         if variant is None or not variant.output_asset_id:
+            if force:
+                continue
             raise JobFailure("PROJECT_NOT_RENDERABLE", "Не все блоки сгенерированы")
         asset = await db.get(Asset, variant.output_asset_id)
         if asset is None or not storage.exists(asset.storage_path):
+            if force:
+                continue
             raise JobFailure("ASSET_MISSING", "Аудио блока не найдено, перегенерируйте блок")
         pauses = block.pauses_json or {}
         parts.append(

@@ -2,7 +2,7 @@
 
 Backend выступает как безопасная прокладка между iOS-клиентом и AI/audio provider API. Клиент никогда не общается с провайдером напрямую и не содержит provider API keys. Все тяжёлые операции (TTS, voice conversion, dubbing) — асинхронные, через job queue с polling статуса.
 
-**Стек:** Node.js/NestJS (или Python/FastAPI), PostgreSQL, Redis + workers, S3-compatible storage.
+**Стек:** Python/FastAPI, PostgreSQL, Redis + workers, S3-compatible storage.
 
 **Зоны ответственности backend:** авторизация, хранение проектов, интеграция с AI-провайдером, upload/download orchestration, job queue и статусы, billing / credits, pronunciation rules, export asset management.
 

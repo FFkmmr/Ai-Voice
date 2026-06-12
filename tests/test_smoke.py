@@ -11,6 +11,8 @@ _tmp = tempfile.mkdtemp(prefix="aivoice_smoke_test_")
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_tmp}/test.db"
 os.environ["STORAGE_DIR"] = f"{_tmp}/storage"
 os.environ["BASE_URL"] = "http://testserver"
+os.environ["FAL_API_KEY"] = ""  # force MockProvider even if .env has a real key
+os.environ["ADMIN_API_KEY"] = "test-admin-key"  # do not depend on .env value
 
 import pytest
 from fastapi.testclient import TestClient
@@ -423,7 +425,7 @@ def test_admin_grant_credits(client):
     )
     assert r.status_code == 401  # no admin key
 
-    admin_key = {"X-Admin-Api-Key": os.environ.get("ADMIN_API_KEY", "dev-admin-key-change-me")}
+    admin_key = {"X-Admin-Api-Key": "test-admin-key"}
     r = client.post(
         "/v1/admin/users/credits",
         json={"user_id": user_id, "amount": 500, "reason": "Компенсация"},

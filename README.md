@@ -39,12 +39,28 @@ uvicorn app.main:app --reload
 
 Таблицы создаются на старте. Для миграций: `alembic upgrade head`.
 
-## Dev-режим (по умолчанию)
+## AI-провайдер: fal.ai
 
-Внешние сервисы замоканы, всё работает end-to-end без ключей:
+`FAL_API_KEY` задан в `.env` → реальный провайдер [fal.ai](https://fal.ai) (queue API:
+submit → poll → fetch). Ключ убран → `MockProvider` (играбельные WAV-тоны, без сети).
+
+| Фича | Модель (env) | Статус |
+|---|---|---|
+| TTS | `FAL_SPEECH_MODEL` = `fal-ai/minimax/speech-02-turbo` | работает (mp3, duration от модели) |
+| Voice Changer | `FAL_REFINE_MODEL` = `fal-ai/ace-step/audio-to-audio` | работает (исходник загружается в fal CDN) |
+| Dubbing | `FAL_DUBBING_MODEL` = `fal-ai/elevenlabs/dubbing` | работает; аудио и видео, auto-detect исходного языка, голоса сохраняются (voice_id игнорируется) |
+| Translation | `FAL_TEXT_MODEL` = `openrouter/router` + `FAL_TRANSLATE_LLM` = `google/gemini-2.5-flash` | работает; LLM-перевод с автоопределением языка |
+| Music | `FAL_MUSIC_MODEL` = `fal-ai/minimax-music` | зарезервирована, эндпоинтов пока нет |
+
+`provider_voice_id` голосов в сиде — реальные voice ids minimax (`Calm_Woman`,
+`Casual_Guy`, ...). Если БД сидилась старой версией — удалите её или обновите
+`voices.provider_voice_id`, иначе minimax не примет голос.
+
+## Dev-режим
+
+Без `FAL_API_KEY` все внешние сервисы замоканы, всё работает end-to-end:
 
 - **AI-провайдер** — `MockProvider` генерирует настоящие проигрываемые WAV.
-  Реальный провайдер подключается реализацией интерфейса в `app/services/provider.py`.
 - **Авторизация** — основной путь: `POST /v1/auth/register` с client-generated UUID
   (`{"user_id": "<uuid>"}`), идемпотентно. Email-вход — опциональный.
 - **Adapty webhook** — `POST /v1/webhooks/adapty`; без `ADAPTY_WEBHOOK_SECRET` подпись
@@ -98,8 +114,6 @@ tests/
 ## Продакшен-чеклист
 
 Осталось:
-- **`app/services/provider.py`** — заменить `MockProvider` на реальный AI-провайдер
-  (ElevenLabs / Resemble AI / PlayHT и др.). Достаточно дать API-ключ и назвать провайдер.
 - **`app/services/storage.py`** — опционально заменить локальный storage на S3/R2
   (нужно только если несколько серверов или хочешь CDN). Контракт presigned URL уже совпадает.
 - **`ADAPTY_WEBHOOK_SECRET`** — включить проверку подписи когда iOS-команда настроит Adapty.

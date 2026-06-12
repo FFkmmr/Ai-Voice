@@ -69,6 +69,19 @@ class Settings(BaseSettings):
     rl_translate: tuple[int, int] = (20, 500)
     rl_jobs_total: tuple[int, int] = (30, 300)
 
+    # --- fal.ai provider ---
+    # Set FAL_API_KEY to switch the provider from mock to fal.ai.
+    fal_api_key: str | None = None
+    fal_base_url: str = "https://queue.fal.run"
+    fal_music_model: str = "fal-ai/minimax-music"           # reserved for music features
+    fal_refine_model: str = "fal-ai/ace-step/audio-to-audio"  # voice changer (audio -> audio)
+    fal_speech_model: str = "fal-ai/minimax/speech-02-turbo"  # TTS
+    fal_dubbing_model: str = "fal-ai/elevenlabs/dubbing"      # dubbing (audio/video -> dubbed)
+    fal_text_model: str = "openrouter/router"                 # LLM endpoint (translation)
+    fal_translate_llm: str = "google/gemini-2.5-flash"        # model passed to the LLM endpoint
+    fal_poll_interval_sec: float = 1.0
+    fal_timeout_sec: int = 240  # per fal request; dubbing uses the longer worker bound
+
     # --- worker ---
     worker_concurrency: int = 2
     # Mock provider simulated processing time per job, seconds

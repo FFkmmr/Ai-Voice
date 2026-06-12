@@ -92,7 +92,7 @@ async def voice_changer_convert(body: VoiceChangerConvertRequest, db: DB, user: 
         db,
         user_id=user.id,
         job_type="voice_change",
-        params={"voice_id": voice.id, "source_duration": asset.duration},
+        params={"voice_id": voice.id, "source_duration": asset.duration, "source_asset_id": asset.id},
         cost_estimate=credits.estimate_duration_cost(asset.duration),
         description=f"Voice change: {project.title}",
         project_id=project.id,
@@ -137,6 +137,7 @@ async def dubbing_start(body: DubbingStartRequest, db: DB, user: CurrentUser):
         params={
             "voice_id": body.voice_id,
             "source_duration": asset.duration,
+            "source_asset_id": asset.id,
             "source_language": body.source_language,
             "target_language": body.target_language,
         },

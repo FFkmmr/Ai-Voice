@@ -181,7 +181,7 @@ async def render_project(
 
     await check_jobs_rate_limit(db, user)
     job = await jobs_service.create_job(
-        db, user_id=user.id, job_type="project_render", params={}, project_id=project.id,
+        db, user_id=user.id, job_type="project_render", params={"force": force}, project_id=project.id,
     )
     await db.commit()
     jobs_service.enqueue(job.id)

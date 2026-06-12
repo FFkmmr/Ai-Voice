@@ -9,18 +9,20 @@ from app.models import Voice
 
 ALL = ["tts", "voice_changer", "dubbing"]
 
+# provider_voice_id = реальные voice ids minimax speech-02-turbo (fal.ai),
+# работают и с MockProvider (там id влияет только на частоту тона)
 SEED_VOICES = [
-    # name, language, locale, gender, styles, premium, features
-    ("Natalie", "en", "en-US", "female", ["narration", "promo"], False, ALL),
-    ("Ken", "en", "en-US", "male", ["conversational"], False, ALL),
-    ("Amara", "en", "en-GB", "female", ["narration", "audiobook"], True, ALL),
-    ("Diego", "es", "es-ES", "male", ["conversational", "promo"], False, ALL),
-    ("Lucia", "es", "es-MX", "female", ["narration"], True, ALL),
-    ("Alisa", "ru", "ru-RU", "female", ["narration", "promo"], False, ALL),
-    ("Maxim", "ru", "ru-RU", "male", ["conversational"], False, ["tts", "voice_changer"]),
-    ("Greta", "de", "de-DE", "female", ["narration"], False, ALL),
-    ("Louis", "fr", "fr-FR", "male", ["conversational", "narration"], True, ALL),
-    ("Sakura", "ja", "ja-JP", "female", ["narration"], True, ["tts", "dubbing"]),
+    # name, provider_voice_id, language, locale, gender, styles, premium, features
+    ("Natalie", "Calm_Woman", "en", "en-US", "female", ["narration", "promo"], False, ALL),
+    ("Ken", "Casual_Guy", "en", "en-US", "male", ["conversational"], False, ALL),
+    ("Amara", "Wise_Woman", "en", "en-GB", "female", ["narration", "audiobook"], True, ALL),
+    ("Diego", "Deep_Voice_Man", "es", "es-ES", "male", ["conversational", "promo"], False, ALL),
+    ("Lucia", "Lively_Girl", "es", "es-MX", "female", ["narration"], True, ALL),
+    ("Alisa", "Sweet_Girl_2", "ru", "ru-RU", "female", ["narration", "promo"], False, ALL),
+    ("Maxim", "Patient_Man", "ru", "ru-RU", "male", ["conversational"], False, ["tts", "voice_changer"]),
+    ("Greta", "Inspirational_girl", "de", "de-DE", "female", ["narration"], False, ALL),
+    ("Louis", "Determined_Man", "fr", "fr-FR", "male", ["conversational", "narration"], True, ALL),
+    ("Sakura", "Lovely_Girl", "ja", "ja-JP", "female", ["narration"], True, ["tts", "dubbing"]),
 ]
 
 
@@ -29,10 +31,10 @@ async def seed_voices() -> None:
         count = (await db.execute(select(func.count(Voice.id)))).scalar_one()
         if count:
             return
-        for i, (name, lang, locale, gender, styles, premium, features) in enumerate(SEED_VOICES):
+        for i, (name, provider_id, lang, locale, gender, styles, premium, features) in enumerate(SEED_VOICES):
             db.add(
                 Voice(
-                    provider_voice_id=f"mock-{name.lower()}",
+                    provider_voice_id=provider_id,
                     name=name,
                     language=lang,
                     locale=locale,
