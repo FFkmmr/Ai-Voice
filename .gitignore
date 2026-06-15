@@ -13,3 +13,8 @@ test_output/pronunciation_preview.mp3
 test_output/pronunciation_preview2.mp3
 test_output/voice_changed_rachel.mp3
 test_output/voice_changed2.mp3
+# local run / e2e artifacts
+_e2e_run.ps1
+server.log
+*.log
+_real_fal_output.*
