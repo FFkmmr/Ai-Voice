@@ -30,6 +30,9 @@ os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{_tmp}/test.db"
 os.environ["STORAGE_DIR"] = f"{_tmp}/storage"
 os.environ["BASE_URL"] = "http://testserver"
 os.environ["ADMIN_API_KEY"] = "test-admin-key"
+os.environ["ADAPTY_WEBHOOK_SECRET"] = "test-webhook-secret"
+
+ADAPTY_HEADERS = {"Authorization": "Bearer test-webhook-secret"}
 
 import time
 
@@ -128,6 +131,7 @@ def _grant_plus(client, info: dict, product: str = "com.aivoice.plus.monthly") -
     """Upgrade a user to plus/pro via Adapty webhook (replaces Apple validate-ios-purchase)."""
     r = client.post(
         "/v1/webhooks/adapty",
+        headers=ADAPTY_HEADERS,
         json={
             "event_type": "subscription_initial_purchase",
             "event_id": f"test-{uuid.uuid4().hex}",
@@ -1241,6 +1245,7 @@ class TestBilling:
                  expires_at: str = "2027-01-01T00:00:00Z") -> dict:
         r = client.post(
             "/v1/webhooks/adapty",
+            headers=ADAPTY_HEADERS,
             json={
                 "event_type": event_type,
                 "event_id": f"test-{uuid.uuid4().hex}",
@@ -1255,7 +1260,7 @@ class TestBilling:
         info = _register(client)
         r = self._webhook(client, info["user_id"], "subscription_initial_purchase", "com.aivoice.plus.monthly")
         assert r.status_code == 200
-        assert r.json()["status"] == "ok"
+        assert r.json()["status"] == "applied"
         sub = client.get("/v1/me/subscription", headers=info["headers"]).json()
         assert sub["plan"] == "plus"
         credits = client.get("/v1/me/credits", headers=info["headers"]).json()
@@ -1291,9 +1296,10 @@ class TestBilling:
             "vendor_product_id": "com.aivoice.plus.monthly",
             "expires_at": "2027-01-01T00:00:00Z",
         }
-        client.post("/v1/webhooks/adapty", json=payload)
+        client.post("/v1/webhooks/adapty", headers=ADAPTY_HEADERS, json=payload)
         balance1 = client.get("/v1/me/credits", headers=info["headers"]).json()["balance"]
-        client.post("/v1/webhooks/adapty", json=payload)
+        r2 = client.post("/v1/webhooks/adapty", headers=ADAPTY_HEADERS, json=payload)
+        assert r2.json()["status"] == "duplicate"
         balance2 = client.get("/v1/me/credits", headers=info["headers"]).json()["balance"]
         assert balance1 == balance2
 
@@ -1332,9 +1338,9 @@ class TestAdaptyWebhook:
             "vendor_product_id": "com.aivoice.pro.monthly",
             "expires_at": "2026-08-01T00:00:00Z",
         }
-        r = client.post("/v1/webhooks/adapty", json=event)
+        r = client.post("/v1/webhooks/adapty", headers=ADAPTY_HEADERS, json=event)
         assert r.status_code == 200
-        assert r.json()["status"] == "ok"
+        assert r.json()["status"] == "applied"
         r2 = client.get("/v1/me/subscription", headers=info["headers"])
         assert r2.json()["plan"] == "pro"
 
@@ -1343,6 +1349,7 @@ class TestAdaptyWebhook:
         for event_type in ("subscription_initial_purchase", "subscription_renewed"):
             r = client.post(
                 "/v1/webhooks/adapty",
+                headers=ADAPTY_HEADERS,
                 json={
                     "event_type": event_type,
                     "event_id": f"evt-{uuid.uuid4().hex}",
@@ -1351,7 +1358,7 @@ class TestAdaptyWebhook:
                     "expires_at": "2026-09-01T00:00:00Z",
                 },
             )
-            assert r.json()["status"] == "ok"
+            assert r.json()["status"] == "applied"
 
     def test_webhook_idempotent_by_event_id(self, client):
         info = _register(client)
@@ -1363,9 +1370,10 @@ class TestAdaptyWebhook:
             "vendor_product_id": "com.aivoice.pro.monthly",
             "expires_at": "2026-09-01T00:00:00Z",
         }
-        client.post("/v1/webhooks/adapty", json=event)
+        client.post("/v1/webhooks/adapty", headers=ADAPTY_HEADERS, json=event)
         balance_after_first = client.get("/v1/me/credits", headers=info["headers"]).json()["balance"]
-        client.post("/v1/webhooks/adapty", json=event)
+        r2 = client.post("/v1/webhooks/adapty", headers=ADAPTY_HEADERS, json=event)
+        assert r2.json()["status"] == "duplicate"
         balance_after_second = client.get("/v1/me/credits", headers=info["headers"]).json()["balance"]
         assert balance_after_first == balance_after_second
 
@@ -1373,6 +1381,7 @@ class TestAdaptyWebhook:
         info = _register(client)
         r = client.post(
             "/v1/webhooks/adapty",
+            headers=ADAPTY_HEADERS,
             json={
                 "event_type": "non_subscription_purchase",
                 "event_id": f"evt-{uuid.uuid4().hex}",
@@ -1380,7 +1389,7 @@ class TestAdaptyWebhook:
                 "vendor_product_id": "com.aivoice.credits.600",
             },
         )
-        assert r.json()["status"] == "ok"
+        assert r.json()["status"] == "applied"
         r2 = client.get("/v1/me/credits", headers=info["headers"])
         assert r2.json()["balance"] == 60 + 600
 
@@ -1389,6 +1398,7 @@ class TestAdaptyWebhook:
         # first buy plus
         client.post(
             "/v1/webhooks/adapty",
+            headers=ADAPTY_HEADERS,
             json={
                 "event_type": "subscription_initial_purchase",
                 "event_id": f"evt-{uuid.uuid4().hex}",
@@ -1398,21 +1408,54 @@ class TestAdaptyWebhook:
             },
         )
         # then expire
-        client.post(
+        r = client.post(
             "/v1/webhooks/adapty",
+            headers=ADAPTY_HEADERS,
             json={
                 "event_type": "subscription_expired",
+                "event_id": f"evt-{uuid.uuid4().hex}",
                 "customer_user_id": info["user_id"],
             },
         )
+        assert r.json()["status"] == "applied"
         r = client.get("/v1/me/subscription", headers=info["headers"])
         assert r.json()["plan"] == "free"
+
+    def test_subscription_cancelled_keeps_access(self, client):
+        info = _register(client)
+        client.post(
+            "/v1/webhooks/adapty",
+            headers=ADAPTY_HEADERS,
+            json={
+                "event_type": "subscription_initial_purchase",
+                "event_id": f"evt-{uuid.uuid4().hex}",
+                "customer_user_id": info["user_id"],
+                "vendor_product_id": "com.aivoice.plus.monthly",
+                "expires_at": "2027-01-01T00:00:00Z",
+            },
+        )
+        r = client.post(
+            "/v1/webhooks/adapty",
+            headers=ADAPTY_HEADERS,
+            json={
+                "event_type": "subscription_cancelled",
+                "event_id": f"evt-{uuid.uuid4().hex}",
+                "customer_user_id": info["user_id"],
+            },
+        )
+        assert r.json()["status"] == "applied"
+        # auto-renew off but still in paid period -> access kept
+        sub = client.get("/v1/me/subscription", headers=info["headers"]).json()
+        assert sub["plan"] == "plus"
+        assert sub["premium_voices"] is True
 
     def test_unknown_user_acknowledged(self, client):
         r = client.post(
             "/v1/webhooks/adapty",
+            headers=ADAPTY_HEADERS,
             json={
                 "event_type": "subscription_renewed",
+                "event_id": f"evt-{uuid.uuid4().hex}",
                 "customer_user_id": "00000000-0000-0000-0000-000000000000",
                 "vendor_product_id": "com.aivoice.plus.monthly",
             },
@@ -1424,6 +1467,7 @@ class TestAdaptyWebhook:
         info = _register(client)
         r = client.post(
             "/v1/webhooks/adapty",
+            headers=ADAPTY_HEADERS,
             json={
                 "event_type": "some_future_event",
                 "event_id": f"evt-{uuid.uuid4().hex}",
@@ -1431,6 +1475,62 @@ class TestAdaptyWebhook:
             },
         )
         assert r.status_code == 200
+        assert r.json()["status"] == "ignored"
+
+    # --- auth + verification-ping behaviour ---
+
+    def test_missing_bearer_401(self, client):
+        r = client.post("/v1/webhooks/adapty", json={"event_type": "x", "event_id": "z", "customer_user_id": "y"})
+        assert r.status_code == 401
+
+    def test_wrong_bearer_401(self, client):
+        r = client.post("/v1/webhooks/adapty", headers={"Authorization": "Bearer nope"}, json={"event_type": "x"})
+        assert r.status_code == 401
+
+    def test_empty_ping_200(self, client):
+        r = client.post("/v1/webhooks/adapty", headers=ADAPTY_HEADERS, content=b"")
+        assert r.status_code == 200
+        assert r.json()["status"] == "ignored"
+        assert r.json()["reason"] == "empty_body"
+
+    def test_invalid_json_200(self, client):
+        r = client.post("/v1/webhooks/adapty", headers=ADAPTY_HEADERS, content=b"not json")
+        assert r.status_code == 200
+        assert r.json()["reason"] == "invalid_json"
+
+    def test_not_an_object_200(self, client):
+        r = client.post("/v1/webhooks/adapty", headers=ADAPTY_HEADERS, json=[1, 2, 3])
+        assert r.status_code == 200
+        assert r.json()["reason"] == "not_an_object"
+
+    def test_missing_event_id_200(self, client):
+        info = _register(client)
+        r = client.post(
+            "/v1/webhooks/adapty",
+            headers=ADAPTY_HEADERS,
+            json={"event_type": "subscription_renewed", "customer_user_id": info["user_id"]},
+        )
+        assert r.status_code == 200
+        assert r.json()["reason"] == "missing_event_id"
+
+    def test_defensive_nested_payload(self, client):
+        info = _register(client)
+        r = client.post(
+            "/v1/webhooks/adapty",
+            headers=ADAPTY_HEADERS,
+            json={
+                "id": f"evt-{uuid.uuid4().hex}",
+                "event_type": "SUBSCRIPTION_STARTED",  # uppercase -> lowercased
+                "profile": {"customer_user_id": info["user_id"]},
+                "event_properties": {
+                    "product_id": "com.aivoice.plus.monthly",
+                    "expires_at": "2027-01-01T00:00:00Z",
+                },
+            },
+        )
+        assert r.status_code == 200
+        assert r.json()["status"] == "applied"
+        assert client.get("/v1/me/subscription", headers=info["headers"]).json()["plan"] == "plus"
 
 
 # ---------------------------------------------------------------------------

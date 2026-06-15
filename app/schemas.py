@@ -350,20 +350,14 @@ class DirectExportResponse(BaseModel):
 
 # ---------- billing ----------
 
-class AdaptyWebhookRequest(BaseModel):
-    """Simplified Adapty event payload; unknown extra fields are accepted."""
-
-    model_config = ConfigDict(extra="allow")
-
-    event_type: str
-    customer_user_id: str
-    event_id: str | None = None
-    vendor_product_id: str | None = None
-    expires_at: datetime | None = None
-
-
 class AdaptyWebhookResponse(BaseModel):
-    status: str
+    """Webhook ack. Adapty retries any non-2xx, so the handler returns 200 with a
+    descriptive status for all routine cases (only auth/misconfig are 401/500)."""
+
+    status: str  # applied | duplicate | ignored | user_not_found
+    reason: str | None = None
+    event_type: str | None = None
+    action: str | None = None
 
 
 # ---------- admin ----------

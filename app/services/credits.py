@@ -124,10 +124,11 @@ async def get_subscription(db: AsyncSession, user_id: str) -> Subscription:
         sub = Subscription(user_id=user_id)
         db.add(sub)
         await db.flush()
-    # lazily expire a lapsed paid plan
+    # lazily expire a lapsed paid plan (active or canceled-but-still-in-period)
     if sub.plan != "free" and sub.renew_at and sub.renew_at < datetime.now(timezone.utc).replace(tzinfo=None):
-        if sub.status == "active":
+        if sub.status in ("active", "grace_period"):
             sub.status = "expired"
+            sub.plan = "free"
     return sub
 
 

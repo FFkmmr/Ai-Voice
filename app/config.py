@@ -24,7 +24,9 @@ class Settings(BaseSettings):
     signed_url_ttl_sec: int = 3600
 
     # --- adapty ---
-    # Shared secret expected in the Adapty-Signature header; None = no check (dev).
+    # Static bearer token Adapty sends as `Authorization: Bearer <secret>` (Adapty
+    # does NOT HMAC-sign payloads). REQUIRED in prod: if unset the webhook is
+    # fail-closed and returns 500. Generate: python -c "import secrets; print(secrets.token_urlsafe(32))"
     adapty_webhook_secret: str | None = None
 
     # --- redis ---

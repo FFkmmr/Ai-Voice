@@ -13,6 +13,9 @@ os.environ["STORAGE_DIR"] = f"{_tmp}/storage"
 os.environ["BASE_URL"] = "http://testserver"
 os.environ["FAL_API_KEY"] = ""  # force MockProvider even if .env has a real key
 os.environ["ADMIN_API_KEY"] = "test-admin-key"  # do not depend on .env value
+os.environ["ADAPTY_WEBHOOK_SECRET"] = "test-webhook-secret"
+
+ADAPTY_HEADERS = {"Authorization": "Bearer test-webhook-secret"}
 
 import pytest
 from fastapi.testclient import TestClient
@@ -107,9 +110,9 @@ def test_billing_purchase_idempotent(client, auth):
         "vendor_product_id": "com.aivoice.plus.monthly",
         "expires_at": "2027-01-01T00:00:00Z",
     }
-    r = client.post("/v1/webhooks/adapty", json=event)
+    r = client.post("/v1/webhooks/adapty", headers=ADAPTY_HEADERS, json=event)
     assert r.status_code == 200, r.text
-    assert r.json()["status"] == "ok"
+    assert r.json()["status"] == "applied"
 
     sub = client.get("/v1/me/subscription", headers=auth).json()
     assert sub["plan"] == "plus"
@@ -117,8 +120,8 @@ def test_billing_purchase_idempotent(client, auth):
     assert balance_1 == 60 + 1800
 
     # retry of the same event_id must not double-grant
-    r = client.post("/v1/webhooks/adapty", json=event)
-    assert r.json()["status"] == "ok"
+    r = client.post("/v1/webhooks/adapty", headers=ADAPTY_HEADERS, json=event)
+    assert r.json()["status"] == "duplicate"
     balance_2 = client.get("/v1/me/credits", headers=auth).json()["balance"]
     assert balance_2 == balance_1
 
@@ -366,9 +369,9 @@ def test_adapty_webhook(client):
         "vendor_product_id": "com.aivoice.pro.monthly",
         "expires_at": "2026-07-10T12:00:00Z",
     }
-    r = client.post("/v1/webhooks/adapty", json=event)
+    r = client.post("/v1/webhooks/adapty", headers=ADAPTY_HEADERS, json=event)
     assert r.status_code == 200, r.text
-    assert r.json()["status"] == "ok"
+    assert r.json()["status"] == "applied"
 
     r = client.get("/v1/me/subscription", headers=token)
     assert r.json()["plan"] == "pro"
@@ -376,14 +379,15 @@ def test_adapty_webhook(client):
     assert r.json()["balance"] == 60 + 7200
 
     # retry of the same event must not double-grant
-    r = client.post("/v1/webhooks/adapty", json=event)
-    assert r.json()["status"] == "ok"
+    r = client.post("/v1/webhooks/adapty", headers=ADAPTY_HEADERS, json=event)
+    assert r.json()["status"] == "duplicate"
     r = client.get("/v1/me/credits", headers=token)
     assert r.json()["balance"] == 60 + 7200
 
     # consumable credit pack
     r = client.post(
         "/v1/webhooks/adapty",
+        headers=ADAPTY_HEADERS,
         json={
             "event_type": "non_subscription_purchase",
             "event_id": "evt-2",
@@ -391,15 +395,16 @@ def test_adapty_webhook(client):
             "vendor_product_id": "com.aivoice.credits.600",
         },
     )
-    assert r.json()["status"] == "ok"
+    assert r.json()["status"] == "applied"
     r = client.get("/v1/me/credits", headers=token)
     assert r.json()["balance"] == 60 + 7200 + 600
 
     # unknown user / unknown event are acknowledged, not retried
     r = client.post(
         "/v1/webhooks/adapty",
-        json={"event_type": "subscription_renewed", "customer_user_id": "missing",
-              "vendor_product_id": "com.aivoice.plus.monthly"},
+        headers=ADAPTY_HEADERS,
+        json={"event_type": "subscription_renewed", "event_id": "evt-3",
+              "customer_user_id": "missing", "vendor_product_id": "com.aivoice.plus.monthly"},
     )
     assert r.status_code == 200
     assert r.json()["status"] == "user_not_found"
@@ -407,9 +412,10 @@ def test_adapty_webhook(client):
     # expiration downgrades the plan
     r = client.post(
         "/v1/webhooks/adapty",
-        json={"event_type": "subscription_expired", "customer_user_id": user_id},
+        headers=ADAPTY_HEADERS,
+        json={"event_type": "subscription_expired", "event_id": "evt-4", "customer_user_id": user_id},
     )
-    assert r.json()["status"] == "ok"
+    assert r.json()["status"] == "applied"
     r = client.get("/v1/me/subscription", headers=token)
     assert r.json()["plan"] == "free"
 
