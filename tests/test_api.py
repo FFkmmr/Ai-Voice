@@ -1593,6 +1593,58 @@ class TestAdmin:
         )
         assert r.status_code in (400, 422)
 
+    def test_set_subscription_grants_premium(self, client):
+        info = _register(client)
+        r = client.post(
+            "/v1/admin/users/subscription",
+            json={"user_id": info["user_id"], "plan": "pro"},
+            headers=ADMIN_HEADERS,
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["subscription"]["plan"] == "pro"
+        assert body["subscription"]["status"] == "active"
+        assert body["subscription"]["premium_voices"] is True
+        assert body["credits"]["balance"] == 60 + 7200  # signup + pro monthly grant
+        # reflected on the user-facing endpoint
+        sub = client.get("/v1/me/subscription", headers=info["headers"]).json()
+        assert sub["plan"] == "pro" and sub["premium_voices"] is True
+
+    def test_set_subscription_without_credits(self, client):
+        info = _register(client)
+        r = client.post(
+            "/v1/admin/users/subscription",
+            json={"user_id": info["user_id"], "plan": "plus", "grant_credits": False},
+            headers=ADMIN_HEADERS,
+        )
+        assert r.json()["subscription"]["plan"] == "plus"
+        assert r.json()["credits"]["balance"] == 60  # no extra grant
+
+    def test_set_subscription_downgrade_free(self, client):
+        info = _register(client)
+        client.post("/v1/admin/users/subscription",
+                    json={"user_id": info["user_id"], "plan": "pro"}, headers=ADMIN_HEADERS)
+        r = client.post("/v1/admin/users/subscription",
+                        json={"user_id": info["user_id"], "plan": "free"}, headers=ADMIN_HEADERS)
+        assert r.json()["subscription"]["plan"] == "free"
+        assert r.json()["subscription"]["premium_voices"] is False
+
+    def test_set_subscription_no_key_returns_401(self, client):
+        info = _register(client)
+        r = client.post(
+            "/v1/admin/users/subscription",
+            json={"user_id": info["user_id"], "plan": "pro"},
+        )
+        assert r.status_code == 401
+
+    def test_set_subscription_unknown_user_404(self, client):
+        r = client.post(
+            "/v1/admin/users/subscription",
+            json={"user_id": "00000000-0000-0000-0000-000000000000", "plan": "pro"},
+            headers=ADMIN_HEADERS,
+        )
+        assert r.status_code == 404
+
 
 # ---------------------------------------------------------------------------
 # Project render edge cases

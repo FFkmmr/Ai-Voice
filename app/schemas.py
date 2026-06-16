@@ -373,6 +373,19 @@ class AdminGrantCreditsResponse(BaseModel):
     credits: CreditsResponse
 
 
+class AdminSetSubscriptionRequest(BaseModel):
+    user_id: str
+    plan: Literal["free", "plus", "pro"]
+    duration_days: int = Field(default=30, ge=1, le=3650)  # for plus/pro
+    grant_credits: bool = True  # also grant the plan's monthly credits
+
+
+class AdminSubscriptionResponse(BaseModel):
+    user_id: str
+    subscription: SubscriptionResponse
+    credits: CreditsResponse
+
+
 class LedgerEntryResponse(BaseModel):
     id: str
     type: str
