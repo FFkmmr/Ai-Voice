@@ -42,7 +42,9 @@ async def seed_voices() -> None:
                     locale=locale,
                     gender=gender,
                     styles=styles,
-                    preview_url=f"https://cdn.aivoice.app/voices/{name.lower()}.mp3",
+                    # preview_url is computed dynamically by the voices router
+                    # (GET /voices/{id}/preview on our own domain) — not stored
+                    preview_url="",
                     is_premium=premium,
                     supported_features=features,
                     sort_order=i,

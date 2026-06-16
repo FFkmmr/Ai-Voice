@@ -18,16 +18,16 @@ async def get_current_user(
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> User:
     if creds is None:
-        raise ApiError(401, "UNAUTHORIZED", "Требуется авторизация")
+        raise ApiError(401, "UNAUTHORIZED", "Authentication required")
     try:
         user_id = decode_access_token(creds.credentials)
     except pyjwt.ExpiredSignatureError:
-        raise ApiError(401, "TOKEN_EXPIRED", "Access token истёк")
+        raise ApiError(401, "TOKEN_EXPIRED", "Access token expired")
     except pyjwt.InvalidTokenError:
-        raise ApiError(401, "UNAUTHORIZED", "Невалидный access token")
+        raise ApiError(401, "UNAUTHORIZED", "Invalid access token")
     user = await db.get(User, user_id)
     if user is None:
-        raise ApiError(401, "UNAUTHORIZED", "Пользователь не найден")
+        raise ApiError(401, "UNAUTHORIZED", "User not found")
     return user
 
 
@@ -39,7 +39,7 @@ async def get_owned_project(db: AsyncSession, user_id: str, project_id: str) -> 
     """Foreign/deleted projects -> 404 (not 403: do not leak existence)."""
     project = await db.get(Project, project_id)
     if project is None or project.user_id != user_id or project.deleted_at is not None:
-        raise not_found("Проект")
+        raise not_found("Project")
     return project
 
 

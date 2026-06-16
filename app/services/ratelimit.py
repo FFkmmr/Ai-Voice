@@ -91,7 +91,7 @@ def check(key: str, user_id: str, limit: int, error_code: str = "RATE_LIMIT_EXCE
         count = _redis_sliding_window(full_key, WINDOW_SEC, limit + 1, now)
         if count > limit:
             raise ApiError(
-                429, error_code, "Превышен лимит запросов, попробуйте позже",
+                429, error_code, "Rate limit exceeded, please try again later",
                 {"limit": limit, "reset": reset},
             )
         remaining = max(0, limit - count)
@@ -102,7 +102,7 @@ def check(key: str, user_id: str, limit: int, error_code: str = "RATE_LIMIT_EXCE
             reset = int(q[0] + WINDOW_SEC)
         if len(q) >= limit:
             raise ApiError(
-                429, error_code, "Превышен лимит запросов, попробуйте позже",
+                429, error_code, "Rate limit exceeded, please try again later",
                 {"limit": limit, "reset": reset},
             )
         q.append(now)
@@ -123,12 +123,12 @@ def check_bruteforce(email: str, ip: str) -> None:
         rkey = f"bf:{key}"
         count = _redis_count(rkey, _BRUTE_WINDOW, now)
         if count >= _BRUTE_LIMIT:
-            raise ApiError(429, "TOO_MANY_ATTEMPTS", "Слишком много попыток входа, попробуйте через 15 минут")
+            raise ApiError(429, "TOO_MANY_ATTEMPTS", "Too many login attempts, please try again in 15 minutes")
     else:
         q = _fails[key]
         _prune(q, _BRUTE_WINDOW, now)
         if len(q) >= _BRUTE_LIMIT:
-            raise ApiError(429, "TOO_MANY_ATTEMPTS", "Слишком много попыток входа, попробуйте через 15 минут")
+            raise ApiError(429, "TOO_MANY_ATTEMPTS", "Too many login attempts, please try again in 15 minutes")
 
 
 def register_fail(email: str, ip: str) -> None:

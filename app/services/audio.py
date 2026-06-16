@@ -12,6 +12,7 @@ import math
 import shutil
 import struct
 import subprocess
+import tempfile
 import wave
 from pathlib import Path
 
@@ -68,6 +69,66 @@ def concat_wavs(parts: list[tuple[bytes, float, float]]) -> bytes:
 
 def ffmpeg_available() -> bool:
     return shutil.which("ffmpeg") is not None
+
+
+def _is_wav(data: bytes) -> bool:
+    return data[:4] == b"RIFF"
+
+
+def concat_audio(parts: list[tuple[bytes, float, float]]) -> tuple[bytes, str, str, float]:
+    """Concatenate audio parts (bytes, before_sec, after_sec) with pauses.
+    Returns (data, mime_type, ext, duration_sec).
+
+    All-WAV input (mock provider / dev) uses the pure-Python wave path so it works
+    without ffmpeg. Any compressed input (mp3 from the real provider) goes through
+    ffmpeg and produces mp3 (uniform output, lossless concat of equal codecs)."""
+    if all(_is_wav(d) for d, _, _ in parts):
+        wav = concat_wavs(parts)
+        return wav, "audio/wav", ".wav", wav_duration(wav)
+
+    if not ffmpeg_available():
+        raise RuntimeError("ffmpeg is required to assemble compressed audio")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        audio_files: list[Path] = []
+        for i, (data, _, _) in enumerate(parts):
+            p = tmpdir / f"part{i}"
+            p.write_bytes(data)
+            audio_files.append(p)
+
+        # ordered stream list: silence segments are extra lavfi inputs
+        order: list[tuple[str, int]] = []
+        silence: list[float] = []
+        for i, (_, before, after) in enumerate(parts):
+            if before > 0:
+                order.append(("s", len(silence))); silence.append(before)
+            order.append(("a", i))
+            if after > 0:
+                order.append(("s", len(silence))); silence.append(after)
+
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+        for f in audio_files:
+            cmd += ["-i", str(f)]
+        for d in silence:
+            cmd += ["-f", "lavfi", "-t", f"{d}", "-i",
+                    "anullsrc=channel_layout=mono:sample_rate=44100"]
+
+        n = len(audio_files)
+        labels, fc = [], []
+        for k, (typ, ref) in enumerate(order):
+            idx = ref if typ == "a" else n + ref
+            fc.append(f"[{idx}:a]aformat=sample_rates=44100:channel_layouts=mono[a{k}]")
+            labels.append(f"[a{k}]")
+        fc.append("".join(labels) + f"concat=n={len(order)}:v=0:a=1[out]")
+
+        out = tmpdir / "out.mp3"
+        cmd += ["-filter_complex", ";".join(fc), "-map", "[out]", str(out)]
+        res = subprocess.run(cmd, capture_output=True, timeout=600)
+        if res.returncode != 0 or not out.is_file():
+            raise RuntimeError(f"ffmpeg concat failed: {res.stderr.decode('utf-8', 'ignore')[:300]}")
+        data = out.read_bytes()
+        return data, "audio/mpeg", ".mp3", probe_duration(out, len(data))
 
 
 def probe_duration(path: Path, size_bytes: int) -> float:

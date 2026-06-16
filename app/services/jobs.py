@@ -131,17 +131,17 @@ async def _worker_loop(idx: int) -> None:
                     await _finish_ok(db, job)
                 except asyncio.TimeoutError:
                     await _finish_fail(db, job, "PROVIDER_TIMEOUT",
-                                       "Генерация заняла слишком много времени. Кредиты возвращены.")
+                                       "Generation timed out. Credits were refunded.")
                 except JobFailure as exc:
                     await _finish_fail(db, job, exc.code, exc.message)
                 except ProviderError:
                     log.exception("job %s provider error", job_id)
                     await _finish_fail(db, job, "PROVIDER_FAILED",
-                                       "Сервис генерации временно недоступен. Кредиты возвращены.")
+                                       "The generation service is temporarily unavailable. Credits were refunded.")
                 except Exception:
                     log.exception("job %s failed", job_id)
                     await _finish_fail(db, job, "PROVIDER_FAILED",
-                                       "Не удалось выполнить генерацию. Кредиты возвращены.")
+                                       "Generation failed. Credits were refunded.")
                 await db.commit()
         except Exception:
             log.exception("worker %s crashed on job %s", idx, job_id)
@@ -209,7 +209,7 @@ async def _source_audio(db: AsyncSession, job: RenderJob) -> AudioSource:
     asset_id = job.params_json.get("source_asset_id")
     asset = await db.get(Asset, asset_id) if asset_id else None
     if asset is None or not storage.exists(asset.storage_path):
-        raise JobFailure("ASSET_MISSING", "Исходный файл не найден, загрузите заново")
+        raise JobFailure("ASSET_MISSING", "Source file not found, please upload again")
     url, _ = storage.download_url(asset)
     return AudioSource(
         data=storage.read_bytes(asset.storage_path),
@@ -221,7 +221,7 @@ async def _source_audio(db: AsyncSession, job: RenderJob) -> AudioSource:
 async def _voice_for(db: AsyncSession, voice_id: str) -> Voice:
     voice = await db.get(Voice, voice_id)
     if voice is None:
-        raise JobFailure("VOICE_NOT_FOUND", "Выбранный голос недоступен")
+        raise JobFailure("VOICE_NOT_FOUND", "The selected voice is unavailable")
     return voice
 
 
@@ -308,17 +308,17 @@ async def _process_project_render(db: AsyncSession, job: RenderJob) -> None:
     parts: list[tuple[bytes, float, float]] = []
     for block in blocks:
         if not block.active_variant_id:
-            raise JobFailure("PROJECT_NOT_RENDERABLE", "Не все блоки сгенерированы")
+            raise JobFailure("PROJECT_NOT_RENDERABLE", "Not all blocks have been generated")
         variant = await db.get(BlockVariant, block.active_variant_id)
         if variant is None or not variant.output_asset_id:
             if force:
                 continue
-            raise JobFailure("PROJECT_NOT_RENDERABLE", "Не все блоки сгенерированы")
+            raise JobFailure("PROJECT_NOT_RENDERABLE", "Not all blocks have been generated")
         asset = await db.get(Asset, variant.output_asset_id)
         if asset is None or not storage.exists(asset.storage_path):
             if force:
                 continue
-            raise JobFailure("ASSET_MISSING", "Аудио блока не найдено, перегенерируйте блок")
+            raise JobFailure("ASSET_MISSING", "Block audio not found, please re-render the block")
         pauses = block.pauses_json or {}
         parts.append(
             (
@@ -328,9 +328,9 @@ async def _process_project_render(db: AsyncSession, job: RenderJob) -> None:
             )
         )
     if not parts:
-        raise JobFailure("PROJECT_NOT_RENDERABLE", "В проекте нет блоков")
-    combined = audio.concat_wavs(parts)
-    asset = await _save_output_asset(db, job, combined, audio.wav_duration(combined))
+        raise JobFailure("PROJECT_NOT_RENDERABLE", "The project has no blocks")
+    combined, mime, ext, duration = audio.concat_audio(parts)
+    asset = await _save_output_asset(db, job, combined, duration, mime_type=mime, ext=ext)
     await _attach_project_output(db, job, asset)
 
 
@@ -338,7 +338,7 @@ async def _process_export(db: AsyncSession, job: RenderJob) -> None:
     p = job.params_json
     src_asset = await db.get(Asset, p["asset_id"])
     if src_asset is None:
-        raise JobFailure("ASSET_MISSING", "Исходный файл не найден")
+        raise JobFailure("ASSET_MISSING", "Source file not found")
     target_format = p["format"]
     export_id = new_uuid()
     dst_rel = storage.allocate_path(export_id, f".{target_format}")
@@ -346,7 +346,7 @@ async def _process_export(db: AsyncSession, job: RenderJob) -> None:
     if not ok:
         raise JobFailure(
             "FORMAT_NOT_AVAILABLE",
-            "Конвертация в этот формат сейчас недоступна, скачайте исходный формат",
+            "Conversion to this format is currently unavailable, download the original format",
         )
     mime = {"mp3": "audio/mpeg", "wav": "audio/wav", "mp4": "video/mp4"}[target_format]
     asset = Asset(

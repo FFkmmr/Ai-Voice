@@ -55,7 +55,7 @@ async def _create_user(db, email: str | None, auth_provider: str, **kwargs) -> U
     await db.flush()
     db.add(Subscription(user_id=user.id))
     await credits.grant(
-        db, user.id, settings.signup_grant, "signup_bonus", "Стартовые кредиты"
+        db, user.id, settings.signup_grant, "signup_bonus", "Signup bonus"
     )
     return user
 
@@ -69,7 +69,7 @@ async def register(body: RegisterRequest, db: DB):
     user = await db.get(User, user_id)
     is_new = user is None
     if user is not None and user.auth_provider != "device":
-        raise ApiError(409, "USER_ID_CONFLICT", "Этот идентификатор уже занят")
+        raise ApiError(409, "USER_ID_CONFLICT", "This identifier is already taken")
     if is_new:
         user = await _create_user(db, None, "device", id=user_id)
     return await _issue_tokens(db, user, is_new)
@@ -81,7 +81,7 @@ async def email_signup(body: EmailAuthRequest, db: DB):
         await db.execute(select(User).where(User.email == body.email.lower()))
     ).scalar_one_or_none()
     if existing is not None:
-        raise ApiError(409, "EMAIL_ALREADY_EXISTS", "Аккаунт с таким email уже существует")
+        raise ApiError(409, "EMAIL_ALREADY_EXISTS", "An account with this email already exists")
     user = await _create_user(db, body.email, "email", password_hash=hash_password(body.password))
     return await _issue_tokens(db, user, is_new_user=True)
 
@@ -95,7 +95,7 @@ async def email_signin(body: EmailSignInRequest, db: DB, request: Request):
     ).scalar_one_or_none()
     if user is None or user.password_hash is None or not verify_password(body.password, user.password_hash):
         ratelimit.register_fail(body.email, ip)
-        raise ApiError(401, "INVALID_CREDENTIALS", "Неверный email или пароль")
+        raise ApiError(401, "INVALID_CREDENTIALS", "Invalid email or password")
     ratelimit.reset_fails(body.email, ip)
     return await _issue_tokens(db, user, is_new_user=False)
 
@@ -107,7 +107,7 @@ async def refresh_tokens(body: RefreshRequest, db: DB):
         await db.execute(select(RefreshSession).where(RefreshSession.token_hash == token_hash))
     ).scalar_one_or_none()
     if session is None:
-        raise ApiError(401, "INVALID_REFRESH_TOKEN", "Невалидный refresh token")
+        raise ApiError(401, "INVALID_REFRESH_TOKEN", "Invalid refresh token")
     if session.rotated or session.revoked:
         # reuse of a rotated token -> revoke the whole session family
         family = (
@@ -118,14 +118,14 @@ async def refresh_tokens(body: RefreshRequest, db: DB):
         for s in family:
             s.revoked = True
         await db.commit()
-        raise ApiError(401, "INVALID_REFRESH_TOKEN", "Невалидный refresh token")
+        raise ApiError(401, "INVALID_REFRESH_TOKEN", "Invalid refresh token")
     if session.expires_at < _utcnow():
-        raise ApiError(401, "INVALID_REFRESH_TOKEN", "Refresh token истёк")
+        raise ApiError(401, "INVALID_REFRESH_TOKEN", "Refresh token expired")
 
     session.rotated = True
     user = await db.get(User, session.user_id)
     if user is None:
-        raise ApiError(401, "INVALID_REFRESH_TOKEN", "Пользователь не найден")
+        raise ApiError(401, "INVALID_REFRESH_TOKEN", "User not found")
     return await _issue_tokens(db, user, is_new_user=False, family_id=session.family_id)
 
 

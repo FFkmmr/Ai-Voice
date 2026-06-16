@@ -156,13 +156,13 @@ async def render_project(
     """Assembles the final file from active variants. Local stitching — free."""
     project = await get_owned_project(db, user.id, project_id)
     if project.type != "tts":
-        raise ApiError(400, "VALIDATION_ERROR", "Сборка доступна только для TTS-проектов")
+        raise ApiError(400, "VALIDATION_ERROR", "Assembly is available only for TTS projects")
     force = body.force if body else False
 
     blocks = await load_blocks(db, project.id)
     if not blocks:
         raise ApiError(
-            409, "PROJECT_NOT_RENDERABLE", "В проекте нет блоков",
+            409, "PROJECT_NOT_RENDERABLE", "The project has no blocks",
             {"blocks_without_variant": [], "stale_blocks": []},
         )
     without_variant = [b.id for b, v in blocks if not b.active_variant_id]
@@ -175,7 +175,7 @@ async def render_project(
     if without_variant or (stale and not force):
         raise ApiError(
             409, "PROJECT_NOT_RENDERABLE",
-            "Некоторые блоки не сгенерированы или устарели",
+            "Some blocks are not generated or are stale",
             {"blocks_without_variant": without_variant, "stale_blocks": stale},
         )
 

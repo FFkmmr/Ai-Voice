@@ -72,7 +72,7 @@ async def create_rule(body: RuleCreateRequest, db: DB, user: CurrentUser):
         )
     ).scalar_one_or_none()
     if duplicate is not None:
-        raise ApiError(409, "RULE_ALREADY_EXISTS", "Правило для этого термина уже существует")
+        raise ApiError(409, "RULE_ALREADY_EXISTS", "A rule for this term already exists")
 
     scope_filter = (
         PronunciationRule.project_id == body.project_id
@@ -88,7 +88,7 @@ async def create_rule(body: RuleCreateRequest, db: DB, user: CurrentUser):
     ).scalar_one()
     limit = settings.rules_project_max if body.project_id else settings.rules_global_max
     if count >= limit:
-        raise ApiError(400, "RULE_LIMIT_EXCEEDED", f"Достигнут лимит правил ({limit})")
+        raise ApiError(400, "RULE_LIMIT_EXCEEDED", f"Rule limit reached ({limit})")
 
     rule = PronunciationRule(
         user_id=user.id,
@@ -107,7 +107,7 @@ async def create_rule(body: RuleCreateRequest, db: DB, user: CurrentUser):
 async def patch_rule(rule_id: str, body: RulePatchRequest, db: DB, user: CurrentUser):
     rule = await db.get(PronunciationRule, rule_id)
     if rule is None or rule.user_id != user.id:
-        raise not_found("Правило")
+        raise not_found("Rule")
     if body.pronunciation is not None:
         rule.pronunciation = body.pronunciation
     if body.rule_type is not None:
@@ -120,7 +120,7 @@ async def patch_rule(rule_id: str, body: RulePatchRequest, db: DB, user: Current
 async def delete_rule(rule_id: str, db: DB, user: CurrentUser):
     rule = await db.get(PronunciationRule, rule_id)
     if rule is None or rule.user_id != user.id:
-        raise not_found("Правило")
+        raise not_found("Rule")
     await db.delete(rule)
     await db.commit()
     return None

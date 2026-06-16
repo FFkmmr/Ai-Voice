@@ -98,7 +98,7 @@ async def settle_failure(db: AsyncSession, job_id: str) -> None:
             type="refund",
             amount=amount,
             source=hold.source,
-            description="Возврат за неудавшуюся генерацию",
+            description="Refund for failed generation",
             render_job_id=job_id,
         )
     )

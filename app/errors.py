@@ -21,21 +21,21 @@ def error_body(code: str, message: str, details: Any = None) -> dict:
 
 
 # Shortcuts for the most common errors
-def not_found(resource: str = "Ресурс") -> ApiError:
-    return ApiError(404, "NOT_FOUND", f"{resource} не найден")
+def not_found(resource: str = "Resource") -> ApiError:
+    return ApiError(404, "NOT_FOUND", f"{resource} not found")
 
 
 def insufficient_credits(required: int, balance: int) -> ApiError:
     return ApiError(
         402,
         "INSUFFICIENT_CREDITS",
-        "Недостаточно кредитов для этой операции",
+        "Insufficient credits for this operation",
         {"required": required, "balance": balance},
     )
 
 
 def premium_voice_required() -> ApiError:
-    return ApiError(403, "PREMIUM_VOICE_REQUIRED", "Этот голос доступен только по подписке")
+    return ApiError(403, "PREMIUM_VOICE_REQUIRED", "This voice is available only with a subscription")
 
 
 def register_error_handlers(app: FastAPI) -> None:
@@ -54,7 +54,7 @@ def register_error_handlers(app: FastAPI) -> None:
         ]
         return JSONResponse(
             status_code=400,
-            content=error_body("VALIDATION_ERROR", "Невалидный запрос", details),
+            content=error_body("VALIDATION_ERROR", "Invalid request", details),
         )
 
     @app.exception_handler(StarletteHTTPException)
@@ -71,5 +71,5 @@ def register_error_handlers(app: FastAPI) -> None:
     async def unhandled_error_handler(_: Request, exc: Exception) -> JSONResponse:
         return JSONResponse(
             status_code=500,
-            content=error_body("INTERNAL_ERROR", "Внутренняя ошибка сервера"),
+            content=error_body("INTERNAL_ERROR", "Internal server error"),
         )

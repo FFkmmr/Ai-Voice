@@ -14,9 +14,9 @@ async def get_voice_checked(
     """Active voice + premium gating + feature support."""
     voice = await db.get(Voice, voice_id)
     if voice is None or not voice.is_active:
-        raise not_found("Голос")
+        raise not_found("Voice")
     if feature and feature not in (voice.supported_features or []):
-        raise ApiError(400, "VALIDATION_ERROR", "Голос не поддерживает эту функцию")
+        raise ApiError(400, "VALIDATION_ERROR", "This voice does not support this feature")
     if voice.is_premium:
         sub = await credits.get_subscription(db, user.id)
         if not sub.is_paid:

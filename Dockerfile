@@ -15,6 +15,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # ── final image ───────────────────────────────────────────────────────────────
 FROM base AS final
+
+# ffmpeg/ffprobe: mp3 export, project assembly (concat of provider mp3s),
+# and accurate duration probing of uploaded/compressed media.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY --from=deps /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
 COPY --from=deps /usr/local/bin /usr/local/bin
 

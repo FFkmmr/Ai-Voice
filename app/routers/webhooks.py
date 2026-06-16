@@ -120,7 +120,7 @@ async def adapty_webhook(request: Request, db: DB):
 
     authz = request.headers.get("authorization")
     if not authz or not hmac.compare_digest(authz, f"Bearer {secret}"):
-        return _err(401, "UNAUTHORIZED", "Невалидный или отсутствующий webhook-токен")
+        return _err(401, "UNAUTHORIZED", "Invalid or missing webhook token")
 
     # --- from here on every routine bad input is acknowledged with 200 ignored ---
     raw = await request.body()

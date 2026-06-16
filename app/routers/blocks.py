@@ -34,7 +34,7 @@ def _utcnow() -> datetime:
 async def _get_owned_block(db, user_id: str, block_id: str) -> ProjectBlock:
     block = await db.get(ProjectBlock, block_id)
     if block is None:
-        raise not_found("Блок")
+        raise not_found("Block")
     await get_owned_project(db, user_id, block.project_id)  # 404 if foreign
     return block
 
@@ -54,7 +54,7 @@ async def _block_variants(db, block_id: str) -> list[BlockVariant]:
 def _validate_text(text: str) -> None:
     if len(text) > settings.block_text_max:
         raise ApiError(
-            400, "TEXT_TOO_LONG", f"Максимум {settings.block_text_max} символов на блок",
+            400, "TEXT_TOO_LONG", f"Maximum {settings.block_text_max} characters per block",
             {"max": settings.block_text_max, "actual": len(text)},
         )
 
@@ -63,7 +63,7 @@ def _validate_text(text: str) -> None:
 async def create_block(project_id: str, body: BlockCreateRequest, db: DB, user: CurrentUser):
     project = await get_owned_project(db, user.id, project_id)
     if project.type != "tts":
-        raise ApiError(400, "VALIDATION_ERROR", "Блоки доступны только в TTS-проектах")
+        raise ApiError(400, "VALIDATION_ERROR", "Blocks are available only in TTS projects")
     _validate_text(body.text)
 
     blocks = list(
@@ -78,7 +78,7 @@ async def create_block(project_id: str, body: BlockCreateRequest, db: DB, user: 
     if len(blocks) >= settings.blocks_per_project_max:
         raise ApiError(
             400, "BLOCK_LIMIT_EXCEEDED",
-            f"Максимум {settings.blocks_per_project_max} блоков в проекте",
+            f"Maximum {settings.blocks_per_project_max} blocks per project",
         )
 
     # insertion position + settings inheritance from the previous block
@@ -87,12 +87,12 @@ async def create_block(project_id: str, body: BlockCreateRequest, db: DB, user: 
     if body.after_block_id is not None:
         idx = next((i for i, b in enumerate(blocks) if b.id == body.after_block_id), None)
         if idx is None:
-            raise ApiError(400, "VALIDATION_ERROR", "after_block_id не из этого проекта")
+            raise ApiError(400, "VALIDATION_ERROR", "after_block_id does not belong to this project")
         insert_at, prev = idx + 1, blocks[idx]
 
     voice_id = body.voice_id or (prev.voice_id if prev else None)
     if voice_id is None:
-        raise ApiError(400, "VALIDATION_ERROR", "voice_id обязателен для первого блока")
+        raise ApiError(400, "VALIDATION_ERROR", "voice_id is required for the first block")
     await get_voice_checked(db, user, voice_id, feature="tts")
 
     block = ProjectBlock(
@@ -122,7 +122,7 @@ async def reorder_blocks(project_id: str, body: BlocksReorderRequest, db: DB, us
         ).scalars()
     }
     if set(body.block_ids) != set(blocks.keys()) or len(body.block_ids) != len(blocks):
-        raise ApiError(400, "VALIDATION_ERROR", "Нужен полный список блоков проекта в новом порядке")
+        raise ApiError(400, "VALIDATION_ERROR", "The full list of project blocks in the new order is required")
     for i, block_id in enumerate(body.block_ids):
         blocks[block_id].order_index = i
     await db.commit()
@@ -207,7 +207,7 @@ async def _start_block_render(
             "auto_activate": auto_activate,
         },
         cost_estimate=cost,
-        description="Генерация блока",
+        description="Block generation",
         project_id=block.project_id,
         block_id=block.id,
         variant_id=variant.id,
@@ -230,7 +230,7 @@ async def rerender_block(block_id: str, db: DB, user: CurrentUser):
         )
     ).scalar_one_or_none()
     if active_job:
-        raise ApiError(409, "BLOCK_RENDER_IN_PROGRESS", "По этому блоку уже идёт генерация")
+        raise ApiError(409, "BLOCK_RENDER_IN_PROGRESS", "Generation is already in progress for this block")
     await get_voice_checked(db, user, block.voice_id, feature="tts")
     return await _start_block_render(db, user, block, _variant_settings_snapshot(block), True)
 
@@ -243,7 +243,7 @@ async def create_variant(block_id: str, db: DB, user: CurrentUser, body: Variant
     if len(variants) >= settings.variants_per_block_max:
         raise ApiError(
             400, "VARIANT_LIMIT_EXCEEDED",
-            f"Максимум {settings.variants_per_block_max} вариантов на блок — удалите или выберите",
+            f"Maximum {settings.variants_per_block_max} variants per block — delete one or select a final",
         )
     overrides = body.model_dump(exclude_unset=True) if body else {}
     snap = _variant_settings_snapshot(block, overrides)
@@ -256,9 +256,9 @@ async def select_variant(block_id: str, body: SelectVariantRequest, db: DB, user
     block = await _get_owned_block(db, user.id, block_id)
     variant = await db.get(BlockVariant, body.variant_id)
     if variant is None or variant.block_id != block.id:
-        raise ApiError(400, "VALIDATION_ERROR", "Вариант не принадлежит этому блоку")
+        raise ApiError(400, "VALIDATION_ERROR", "The variant does not belong to this block")
     if variant.status != "ready":
-        raise ApiError(400, "VALIDATION_ERROR", "Вариант ещё не готов")
+        raise ApiError(400, "VALIDATION_ERROR", "The variant is not ready yet")
     block.active_variant_id = variant.id
     # selected variant defines the current sound -> block is no longer stale
     block.audio_settings_updated_at = variant.created_at

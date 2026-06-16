@@ -16,7 +16,7 @@ router = APIRouter(prefix="/admin", tags=["Admin"])
 
 def _require_admin(key: str | None) -> None:
     if key is None or key != settings.admin_api_key:
-        raise ApiError(401, "UNAUTHORIZED", "Невалидный admin API key")
+        raise ApiError(401, "UNAUTHORIZED", "Invalid admin API key")
 
 
 @router.post("/users/credits", response_model=AdminGrantCreditsResponse)
@@ -29,10 +29,10 @@ async def admin_grant_credits(
     _require_admin(x_admin_api_key)
     user = await db.get(User, body.user_id)
     if user is None:
-        raise not_found("Пользователь")
+        raise not_found("User")
     await credits.grant(
         db, user.id, body.amount, "admin_adjustment",
-        body.reason or "Начисление администратором",
+        body.reason or "Admin adjustment",
     )
     await db.commit()
 

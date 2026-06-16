@@ -20,7 +20,7 @@ async def tts_generate(body: TTSGenerateRequest, db: DB, user: CurrentUser):
     With project_id the block is appended to an existing project."""
     if len(body.text) > settings.block_text_max:
         raise ApiError(
-            400, "TEXT_TOO_LONG", f"Максимум {settings.block_text_max} символов",
+            400, "TEXT_TOO_LONG", f"Maximum {settings.block_text_max} characters",
             {"max": settings.block_text_max, "actual": len(body.text)},
         )
     voice = await get_voice_checked(db, user, body.voice_id, feature="tts")
@@ -29,7 +29,7 @@ async def tts_generate(body: TTSGenerateRequest, db: DB, user: CurrentUser):
     if body.project_id:
         project = await get_owned_project(db, user.id, body.project_id)
         if project.type != "tts":
-            raise ApiError(400, "VALIDATION_ERROR", "project_id должен указывать на TTS-проект")
+            raise ApiError(400, "VALIDATION_ERROR", "project_id must reference a TTS project")
         order_index = (
             await db.execute(
                 select(func.count(ProjectBlock.id)).where(ProjectBlock.project_id == project.id)
@@ -99,7 +99,7 @@ async def tts_preview(body: TTSPreviewRequest, db: DB, user: CurrentUser, respon
     """Free quick listen before saving. Not attached to a project, asset lives 24h."""
     if len(body.text) > settings.preview_text_max:
         raise ApiError(
-            400, "TEXT_TOO_LONG", f"Максимум {settings.preview_text_max} символов для превью",
+            400, "TEXT_TOO_LONG", f"Maximum {settings.preview_text_max} characters for a preview",
             {"max": settings.preview_text_max, "actual": len(body.text)},
         )
     await get_voice_checked(db, user, body.voice_id, feature="tts")

@@ -22,7 +22,7 @@ FORMAT_MIMES = {
 async def _get_owned_asset(db, user_id: str, asset_id: str) -> Asset:
     asset = await db.get(Asset, asset_id)
     if asset is None or asset.user_id != user_id:
-        raise not_found("Файл")
+        raise not_found("File")
     return asset
 
 
@@ -31,10 +31,10 @@ async def export_asset(body: AssetExportRequest, db: DB, user: CurrentUser):
     """Same format -> 200 with a direct link; conversion needed -> 202 export job."""
     asset = await _get_owned_asset(db, user.id, body.asset_id)
     if not storage.exists(asset.storage_path):
-        raise not_found("Файл")
+        raise not_found("File")
 
     if body.format == "mp4" and asset.mime_type not in FORMAT_MIMES["mp4"]:
-        raise ApiError(400, "FORMAT_NOT_AVAILABLE", "Видео-экспорт доступен только для dubbing-видео")
+        raise ApiError(400, "FORMAT_NOT_AVAILABLE", "Video export is available only for dubbing videos")
 
     if asset.mime_type in FORMAT_MIMES[body.format]:
         url, expires = storage.download_url(asset)
@@ -61,7 +61,7 @@ async def get_asset(asset_id: str, db: DB, user: CurrentUser):
     """Fresh signed URL on every call (TTL 1h) — re-request when expired."""
     asset = await _get_owned_asset(db, user.id, asset_id)
     if asset.status != "ready" or not storage.exists(asset.storage_path):
-        raise not_found("Файл")
+        raise not_found("File")
     return asset_out(asset)
 
 
@@ -77,7 +77,7 @@ async def delete_asset(asset_id: str, db: DB, user: CurrentUser):
         )
     ).scalar_one_or_none()
     if in_use:
-        raise ApiError(409, "ASSET_IN_USE", "Файл используется активным вариантом блока")
+        raise ApiError(409, "ASSET_IN_USE", "The file is in use by an active block variant")
     storage.delete_file(asset.storage_path)
     await db.delete(asset)
     await db.commit()

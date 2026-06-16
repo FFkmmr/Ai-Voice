@@ -18,12 +18,12 @@ async def translate_text(body: TranslateRequest, db: DB, user: CurrentUser, resp
     """Synchronous translation before TTS / dubbing confirmation. Free, rate-limited."""
     if len(body.text) > settings.translate_text_max:
         raise ApiError(
-            400, "TEXT_TOO_LONG", f"Максимум {settings.translate_text_max} символов",
+            400, "TEXT_TOO_LONG", f"Maximum {settings.translate_text_max} characters",
             {"max": settings.translate_text_max, "actual": len(body.text)},
         )
     if body.target_language.lower() not in SUPPORTED_LANGUAGES:
         raise ApiError(
-            400, "LANGUAGE_NOT_SUPPORTED", "Целевой язык не поддерживается",
+            400, "LANGUAGE_NOT_SUPPORTED", "Target language is not supported",
             {"supported": sorted(SUPPORTED_LANGUAGES)},
         )
     limit = await plan_limit(db, user, settings.rl_translate)

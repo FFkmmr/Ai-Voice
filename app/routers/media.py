@@ -22,6 +22,7 @@ from app.routers._common import check_jobs_rate_limit, get_voice_checked, plan_l
 from app.security import verify_file_url
 from app.services import audio, credits, storage
 from app.services import jobs as jobs_service
+from app.services.lang import normalize_language
 
 router = APIRouter(tags=["Voice Changer", "Dubbing"])
 
@@ -30,12 +31,12 @@ def _validate_upload(body: UploadRequest, allow_video: bool, max_bytes: int) -> 
     allowed = set(storage.AUDIO_MIMES) | (set(storage.VIDEO_MIMES) if allow_video else set())
     if body.mime_type not in allowed:
         raise ApiError(
-            400, "UNSUPPORTED_FORMAT", "Неподдерживаемый формат файла",
+            400, "UNSUPPORTED_FORMAT", "Unsupported file format",
             {"mime_type": body.mime_type},
         )
     if body.size_bytes > max_bytes:
         raise ApiError(
-            400, "FILE_TOO_LARGE", "Файл слишком большой",
+            400, "FILE_TOO_LARGE", "File is too large",
             {"max_bytes": max_bytes, "actual_bytes": body.size_bytes},
         )
 
@@ -53,14 +54,14 @@ async def _make_upload(db, user, body: UploadRequest, allow_video: bool, max_byt
 async def _require_uploaded_source(db, user, asset_id: str, max_duration: int) -> Asset:
     asset = await db.get(Asset, asset_id)
     if asset is None or asset.user_id != user.id:
-        raise not_found("Файл")
+        raise not_found("File")
     if asset.status != "ready" or not storage.exists(asset.storage_path):
-        raise ApiError(400, "UPLOAD_NOT_COMPLETED", "Файл ещё не загружен по upload_url")
+        raise ApiError(400, "UPLOAD_NOT_COMPLETED", "File has not been uploaded to upload_url yet")
     if asset.duration is None:
         asset.duration = audio.probe_duration(storage.abs_path(asset.storage_path), asset.size_bytes)
     if asset.duration > max_duration:
         raise ApiError(
-            400, "DURATION_LIMIT_EXCEEDED", "Файл слишком длинный для вашего плана",
+            400, "DURATION_LIMIT_EXCEEDED", "File is too long for your plan",
             {"limit_sec": max_duration, "actual_sec": math.ceil(asset.duration)},
         )
     return asset
@@ -113,6 +114,15 @@ async def dubbing_upload(body: UploadRequest, db: DB, user: CurrentUser):
 
 @router.post("/dubbing/start", response_model=GenerateAcceptedResponse, status_code=202, tags=["Dubbing"])
 async def dubbing_start(body: DubbingStartRequest, db: DB, user: CurrentUser):
+    # providers require ISO 639-1; the client may send a name ("English") or code
+    target_language = normalize_language(body.target_language)
+    if target_language is None:
+        raise ApiError(
+            400, "LANGUAGE_NOT_SUPPORTED", "Target language is not supported",
+            {"value": body.target_language},
+        )
+    source_language = normalize_language(body.source_language)  # optional, None = auto-detect
+
     if body.voice_id:
         await get_voice_checked(db, user, body.voice_id, feature="dubbing")
     await check_jobs_rate_limit(db, user)
@@ -121,9 +131,9 @@ async def dubbing_start(body: DubbingStartRequest, db: DB, user: CurrentUser):
 
     project = Project(
         user_id=user.id, type="dubbing",
-        title=body.title or f"Dubbing {body.target_language.upper()}",
-        source_language=body.source_language,
-        target_language=body.target_language,
+        title=body.title or f"Dubbing {target_language.upper()}",
+        source_language=source_language,
+        target_language=target_language,
         source_asset_id=asset.id,
     )
     db.add(project)
@@ -138,8 +148,8 @@ async def dubbing_start(body: DubbingStartRequest, db: DB, user: CurrentUser):
             "voice_id": body.voice_id,
             "source_duration": asset.duration,
             "source_asset_id": asset.id,
-            "source_language": body.source_language,
-            "target_language": body.target_language,
+            "source_language": source_language,
+            "target_language": target_language,
         },
         cost_estimate=credits.estimate_duration_cost(asset.duration, multiplier=2),
         description=f"Dubbing: {project.title}",
@@ -160,13 +170,13 @@ async def upload_file(asset_id: str, request: Request, db: DB,
                       exp: int = Query(...), sig: str = Query(...)):
     """Presigned PUT target. Auth = URL signature (mirrors S3 presigned upload)."""
     if not verify_file_url(asset_id, "upload", exp, sig):
-        raise ApiError(401, "INVALID_SIGNATURE", "Ссылка загрузки невалидна или истекла")
+        raise ApiError(401, "INVALID_SIGNATURE", "Upload link is invalid or expired")
     asset = await db.get(Asset, asset_id)
     if asset is None or asset.status != "awaiting_upload":
-        raise not_found("Загрузка")
+        raise not_found("Upload")
     data = await request.body()
     if not data:
-        raise ApiError(400, "VALIDATION_ERROR", "Пустое тело запроса")
+        raise ApiError(400, "VALIDATION_ERROR", "Empty request body")
     size = storage.save_bytes(asset.storage_path, data)
     asset.size_bytes = size
     asset.status = "ready"
@@ -179,8 +189,8 @@ async def upload_file(asset_id: str, request: Request, db: DB,
 async def download_file(asset_id: str, db: DB, exp: int = Query(...), sig: str = Query(...)):
     """Signed GET target. Auth = URL signature (mirrors S3 signed download)."""
     if not verify_file_url(asset_id, "download", exp, sig):
-        raise ApiError(401, "INVALID_SIGNATURE", "Ссылка скачивания невалидна или истекла")
+        raise ApiError(401, "INVALID_SIGNATURE", "Download link is invalid or expired")
     asset = await db.get(Asset, asset_id)
     if asset is None or not storage.exists(asset.storage_path):
-        raise not_found("Файл")
+        raise not_found("File")
     return FileResponse(storage.abs_path(asset.storage_path), media_type=asset.mime_type)
