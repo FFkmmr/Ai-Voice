@@ -58,6 +58,11 @@ class ProviderError(Exception):
     """Provider call failed; the worker maps it to a failed job + refund."""
 
 
+class ProviderBadRequest(ProviderError):
+    """Provider rejected the payload (4xx) — our bug, not an outage: the same
+    input will fail again, so it must not be reported as "try again later"."""
+
+
 class MockProvider:
     """Deterministic-ish mock: TTS duration = chars/15 (matches the credit
     estimate), tone frequency depends on voice so different voices sound
@@ -120,6 +125,40 @@ _MIME_BY_EXT = {
     ".flac": "audio/flac", ".mp4": "video/mp4", ".mov": "video/quicktime",
 }
 
+# minimax voice_setting.emotion accepts only this closed set — anything else is a 422
+_MINIMAX_EMOTIONS = {
+    "happy", "sad", "angry", "fearful", "disgusted", "surprised", "neutral",
+}
+
+# catalog style ids (Voice.styles, exposed by GET /v1/voices) -> minimax emotion
+_EMOTION_BY_STYLE = {
+    "narration": "neutral",
+    "audiobook": "neutral",
+    "conversational": "neutral",
+    "promo": "happy",
+}
+
+
+def emotion_for_style(style: str | None) -> str | None:
+    """Catalog style -> minimax emotion. An unknown style drops the emotion
+    instead of failing the whole generation: a stale style_id on an old block
+    should still render, just without the emotional colouring."""
+    if not style:
+        return None
+    key = style.strip().lower()
+    if key in _MINIMAX_EMOTIONS:
+        return key
+    emotion = _EMOTION_BY_STYLE.get(key)
+    if emotion is None:
+        log.warning("unknown style %r — generating without emotion", style)
+    return emotion
+
+
+def _http_error(what: str, model: str, status: int) -> ProviderError:
+    """4xx (except 429) means fal refused our payload — not a transient outage."""
+    cls = ProviderBadRequest if 400 <= status < 500 and status != 429 else ProviderError
+    return cls(f"{what} failed for {model}: {status}")
+
 
 class FalProvider:
     """fal.ai queue API: POST {base}/{model} → { status_url, response_url },
@@ -138,7 +177,7 @@ class FalProvider:
             )
             if submit.status_code >= 400:
                 log.error("fal submit %s -> %s: %s", model, submit.status_code, submit.text[:500])
-                raise ProviderError(f"fal submit failed: {submit.status_code}")
+                raise _http_error("fal submit", model, submit.status_code)
             sub = submit.json()
             status_url, response_url = sub["status_url"], sub["response_url"]
 
@@ -158,7 +197,7 @@ class FalProvider:
             result = await client.get(response_url, headers=self._headers())
             if result.status_code >= 400:
                 log.error("fal result %s -> %s: %s", model, result.status_code, result.text[:500])
-                raise ProviderError(f"fal result failed: {result.status_code}")
+                raise _http_error("fal result", model, result.status_code)
             return result.json()
 
     async def _upload_source(self, source: AudioSource) -> str:
@@ -228,8 +267,9 @@ class FalProvider:
                 "vol": 1,
             },
         }
-        if style:
-            payload["voice_setting"]["emotion"] = style
+        emotion = emotion_for_style(style)
+        if emotion:
+            payload["voice_setting"]["emotion"] = emotion
         boost = _LANGUAGE_BOOST.get((language or "").lower())
         if boost:
             payload["language_boost"] = boost

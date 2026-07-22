@@ -23,7 +23,7 @@ async def tts_generate(body: TTSGenerateRequest, db: DB, user: CurrentUser):
             400, "TEXT_TOO_LONG", f"Maximum {settings.block_text_max} characters",
             {"max": settings.block_text_max, "actual": len(body.text)},
         )
-    voice = await get_voice_checked(db, user, body.voice_id, feature="tts")
+    voice = await get_voice_checked(db, user, body.voice_id, feature="tts", style_id=body.style_id)
     await check_jobs_rate_limit(db, user)
 
     if body.project_id:
@@ -102,7 +102,7 @@ async def tts_preview(body: TTSPreviewRequest, db: DB, user: CurrentUser, respon
             400, "TEXT_TOO_LONG", f"Maximum {settings.preview_text_max} characters for a preview",
             {"max": settings.preview_text_max, "actual": len(body.text)},
         )
-    await get_voice_checked(db, user, body.voice_id, feature="tts")
+    await get_voice_checked(db, user, body.voice_id, feature="tts", style_id=body.style_id)
     limit = await plan_limit(db, user, settings.rl_tts_preview)
     headers = ratelimit.check("tts_preview", user.id, limit, "PREVIEW_LIMIT_EXCEEDED")
     response.headers.update(headers)
