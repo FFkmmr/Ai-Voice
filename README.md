@@ -66,6 +66,27 @@ submit → poll → fetch). Ключ убран → `MockProvider` (играбе
 - **Adapty webhook** — `POST /v1/webhooks/adapty`; без `ADAPTY_WEBHOOK_SECRET` подпись
   не проверяется. Пользователь находится по `customer_user_id` (= user_id регистрации).
 - **Админ** — `POST /v1/admin/users/credits` с заголовком `X-Admin-Api-Key`.
+
+## Broad CRM Admin API
+
+`app/routers/crm_admin.py`, префикс `/v1/admin`, заголовок `X-Admin-Key` (принимается и
+`X-Admin-Api-Key`), секрет — `ADMIN_API_KEY`; пустой секрет = 401 на всё. Ошибки — `{"detail": ...}`.
+
+| Группа | Эндпоинты |
+|---|---|
+| Пользователи | `GET /users`, `GET /users/{id}`, `GET /users/{id}/payments`, `GET /users/{id}/requests`, `GET /stats`, `POST /users/{id}/tokens`, `POST /users/{id}/subscription` |
+| Экономика | `GET /capabilities`, `GET/POST /products`, `PATCH/DELETE /products/{id}`, `GET /pricing`, `PATCH /pricing/{tariff_id}`, `GET /settings`, `PATCH /settings/{setting_id}` |
+| Расходы | `GET /costs/daily?date_from&date_to` |
+| Креденшлы | `GET /credentials`, `PATCH /credentials/{id}` (`fal.api_key`, `adapty.webhook_secret`; запись требует `CREDENTIALS_ENCRYPTION_KEY`) |
+
+- Каталог продуктов = продукты из конфига + таблица `crm_products`; он же используется при
+  начислении по вебхуку Adapty (`POST /v1/webhooks/adapty`, он же `POST /v1/billing/adapty/webhook`).
+- Тарифы (кредитов за секунду аудио: `tts`, `voice_change`, `dubbing`) и настройки — оверрайды в
+  `crm_overrides`, читаются из БД при каждом запросе.
+- Каждый принятый fal.ai запрос пишется в `provider_usage` (модель, единицы, USD). Цены — только в
+  `app/services/provider_costs.py` (`FAL_PRICES`). Вызовы, исход которых воркер не увидел
+  (таймаут, рестарт), досчитывает фоновая сверка по статусу очереди fal.
+- Старые `POST /v1/admin/users/credits` и `/users/subscription` работают как раньше.
 - **Storage** — файлы в `./storage` (или volume в Docker), signed URLs указывают на
   `PUT /v1/uploads/{id}` и `GET /v1/files/{id}` (аналог presigned S3).
 - **mp3-экспорт** — требует ffmpeg в PATH; без него доступен исходный формат (wav).
@@ -73,9 +94,10 @@ submit → poll → fetch). Ключ убран → `MockProvider` (играбе
 ## Тесты
 
 ```bash
-pytest tests/             # все тесты вместе (138 тестов)
+pytest tests/             # все тесты вместе
 pytest tests/test_api.py  # 123 теста по OpenAPI-спецификации
 pytest tests/test_smoke.py # 15 e2e-тестов основных флоу
+pytest tests/test_crm_admin.py # контракт Broad CRM (схемы CRM — tests/contract/crm_schemas)
 ```
 
 Тесты используют SQLite in-memory в `%TEMP%` — Redis и PostgreSQL не нужны.
