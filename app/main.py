@@ -14,6 +14,7 @@ from app.routers import (
     auth,
     billing,
     blocks,
+    crm_admin,
     jobs,
     me,
     media,
@@ -26,6 +27,7 @@ from app.routers import (
 )
 from app.seed import seed_voices
 from app.services import jobs as jobs_service
+from app.services import provider_costs
 
 logging.basicConfig(level=logging.INFO)
 
@@ -36,7 +38,9 @@ async def lifespan(app: FastAPI):
     await seed_voices()
     await jobs_service.start_workers()
     cleanup_task = asyncio.create_task(cleanup_loop())
+    reconcile_task = asyncio.create_task(provider_costs.reconcile_loop())
     yield
+    reconcile_task.cancel()
     cleanup_task.cancel()
     await jobs_service.stop_workers()
 
@@ -64,7 +68,9 @@ for router in (
     assets.router,
     billing.router,
     webhooks.router,
+    webhooks.billing_router,
     admin.router,
+    crm_admin.router,
 ):
     app.include_router(router, prefix=settings.api_prefix)
 

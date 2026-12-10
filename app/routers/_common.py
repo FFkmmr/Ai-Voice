@@ -2,10 +2,9 @@
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.errors import ApiError, not_found, premium_voice_required
 from app.models import User, Voice
-from app.services import credits, ratelimit
+from app.services import credits, crm_runtime, ratelimit
 
 
 async def get_voice_checked(
@@ -27,7 +26,8 @@ async def get_voice_checked(
 async def check_jobs_rate_limit(db: AsyncSession, user: User) -> None:
     """Global anti-abuse limit on job creation (free 30 / paid 300 per 24h)."""
     sub = await credits.get_subscription(db, user.id)
-    limit = settings.rl_jobs_total[1] if sub.is_paid else settings.rl_jobs_total[0]
+    rl_jobs_total = (await crm_runtime.effective_settings(db)).rl_jobs_total
+    limit = rl_jobs_total[1] if sub.is_paid else rl_jobs_total[0]
     ratelimit.check("jobs_total", user.id, limit)
 
 

@@ -9,8 +9,10 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -61,6 +63,7 @@ class Subscription(Base):
     plan: Mapped[str] = mapped_column(String(16), default="free")  # free | plus | pro
     status: Mapped[str] = mapped_column(String(16), default="active")  # active | expired | grace_period | canceled
     original_transaction_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    product_id: Mapped[str | None] = mapped_column(String(128), nullable=True)  # last applied catalog product
     renew_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
@@ -97,6 +100,11 @@ class ProcessedTransaction(Base):
     transaction_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
     product_id: Mapped[str] = mapped_column(String(128))
+    kind: Mapped[str | None] = mapped_column(String(16), nullable=True)  # purchase | cancel | expire
+    event_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    price_usd: Mapped[float | None] = mapped_column(Numeric(12, 4), nullable=True)  # None = not reported
+    store: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    environment: Mapped[str | None] = mapped_column(String(16), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
@@ -203,6 +211,8 @@ class RenderJob(Base):
     credits_charged: Mapped[int | None] = mapped_column(Integer, nullable=True)
     params_json: Mapped[dict] = mapped_column(JSON, default=dict)  # worker input
     estimated_duration_sec: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # False = created before provider usage was recorded: its provider cost is unknown
+    cost_tracked: Mapped[bool] = mapped_column(Boolean, default=True, server_default=false())
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -230,3 +240,79 @@ class Asset(Base):
     status: Mapped[str] = mapped_column(String(16), default="ready")  # awaiting_upload | ready
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)  # previews: +24h
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class ProviderUsage(Base):
+    """One accepted paid provider call. cost_usd None = not measured (pending or
+    unknown). No FK to users/render_jobs: spend outlives account and project deletion."""
+
+    __tablename__ = "provider_usage"
+    __table_args__ = (Index("ix_provider_usage_status_created", "status", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    provider: Mapped[str] = mapped_column(String(32))
+    model: Mapped[str] = mapped_column(String(128))
+    operation: Mapped[str] = mapped_column(String(32))  # tts | voice_change | dubbing | translate | voice_preview
+    user_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    render_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    response_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    unit: Mapped[str | None] = mapped_column(String(16), nullable=True)  # characters | minutes | tokens
+    units: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reported_units: Mapped[float | None] = mapped_column(Float, nullable=True)  # X-Fal-Billable-Units, audit only
+    tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cost_usd: Mapped[float | None] = mapped_column(Numeric(18, 8), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending")  # pending | succeeded | failed | unknown
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class CrmOverride(Base):
+    """CRM-set value over a config default (resource: tariff | setting)."""
+
+    __tablename__ = "crm_overrides"
+
+    resource: Mapped[str] = mapped_column(String(16), primary_key=True)
+    item_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSON)  # {"v": <value>}
+    actor: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class CrmProduct(Base):
+    """Catalog row: a CRM-created product, or CRM edits over a config product."""
+
+    __tablename__ = "crm_products"
+
+    product_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    purchase_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)  # subscription | one_time
+    plan: Mapped[str | None] = mapped_column(String(16), nullable=True)  # plus | pro for subscriptions
+    tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    archived: Mapped[bool] = mapped_column(Boolean, default=False)
+    actor: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class CrmSubscriptionGrant(Base):
+    """Idempotency of CRM subscription grants (grant_id)."""
+
+    __tablename__ = "crm_subscription_grants"
+
+    grant_id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(36), index=True)
+    product_id: Mapped[str] = mapped_column(String(128))
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class CrmCredential(Base):
+    """Fernet-encrypted secret set from the CRM over the .env value."""
+
+    __tablename__ = "crm_credentials"
+
+    credential_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value_enc: Mapped[str] = mapped_column(Text)
+    fingerprint: Mapped[str] = mapped_column(String(16), default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

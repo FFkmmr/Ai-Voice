@@ -20,7 +20,7 @@ from app.schemas import (
 )
 from app.routers._common import check_jobs_rate_limit, get_voice_checked, plan_limit
 from app.security import verify_file_url
-from app.services import audio, credits, storage
+from app.services import audio, credits, crm_runtime, storage
 from app.services import jobs as jobs_service
 from app.services.lang import normalize_language
 
@@ -78,7 +78,8 @@ async def voice_changer_upload(body: UploadRequest, db: DB, user: CurrentUser):
 async def voice_changer_convert(body: VoiceChangerConvertRequest, db: DB, user: CurrentUser):
     voice = await get_voice_checked(db, user, body.voice_id, feature="voice_changer")
     await check_jobs_rate_limit(db, user)
-    max_duration = await plan_limit(db, user, settings.voice_changer_max_duration)
+    cfg = await crm_runtime.effective_settings(db)
+    max_duration = await plan_limit(db, user, cfg.voice_changer_max_duration)
     asset = await _require_uploaded_source(db, user, body.asset_id, max_duration)
 
     project = Project(
@@ -89,12 +90,16 @@ async def voice_changer_convert(body: VoiceChangerConvertRequest, db: DB, user: 
     await db.flush()
     asset.project_id = project.id
 
+    rate = await crm_runtime.tariff(db, "voice_change")
     job = await jobs_service.create_job(
         db,
         user_id=user.id,
         job_type="voice_change",
-        params={"voice_id": voice.id, "source_duration": asset.duration, "source_asset_id": asset.id},
-        cost_estimate=credits.estimate_duration_cost(asset.duration),
+        params={
+            "voice_id": voice.id, "source_duration": asset.duration, "source_asset_id": asset.id,
+            "credit_rate": rate,
+        },
+        cost_estimate=credits.estimate_duration_cost(asset.duration, rate),
         description=f"Voice change: {project.title}",
         project_id=project.id,
     )
@@ -126,7 +131,8 @@ async def dubbing_start(body: DubbingStartRequest, db: DB, user: CurrentUser):
     if body.voice_id:
         await get_voice_checked(db, user, body.voice_id, feature="dubbing")
     await check_jobs_rate_limit(db, user)
-    max_duration = await plan_limit(db, user, settings.dubbing_max_duration)
+    cfg = await crm_runtime.effective_settings(db)
+    max_duration = await plan_limit(db, user, cfg.dubbing_max_duration)
     asset = await _require_uploaded_source(db, user, body.asset_id, max_duration)
 
     project = Project(
@@ -140,6 +146,7 @@ async def dubbing_start(body: DubbingStartRequest, db: DB, user: CurrentUser):
     await db.flush()
     asset.project_id = project.id
 
+    rate = await crm_runtime.tariff(db, "dubbing")
     job = await jobs_service.create_job(
         db,
         user_id=user.id,
@@ -150,8 +157,9 @@ async def dubbing_start(body: DubbingStartRequest, db: DB, user: CurrentUser):
             "source_asset_id": asset.id,
             "source_language": source_language,
             "target_language": target_language,
+            "credit_rate": rate,
         },
-        cost_estimate=credits.estimate_duration_cost(asset.duration, multiplier=2),
+        cost_estimate=credits.estimate_duration_cost(asset.duration, rate),
         description=f"Dubbing: {project.title}",
         project_id=project.id,
         estimated_duration_sec=max(30, int(asset.duration)),

@@ -12,7 +12,8 @@ Provider API keys live only on the backend. Two implementations:
     * Translation   → FAL_TEXT_MODEL (openrouter/router) + FAL_TRANSLATE_LLM
     * FAL_MUSIC_MODEL — зарезервирована под будущие music-фичи, эндпоинтов нет
 
-Selection in get_provider(): FAL_API_KEY set → FalProvider, otherwise MockProvider.
+Selection in get_provider(): fal key set (CRM overlay or FAL_API_KEY) → FalProvider,
+otherwise MockProvider. Every accepted fal request is recorded in provider_usage.
 """
 
 import asyncio
@@ -25,7 +26,8 @@ from dataclasses import dataclass
 import httpx
 
 from app.config import settings
-from app.services import audio
+from app.db import SessionMaker
+from app.services import audio, credentials, provider_costs
 
 log = logging.getLogger("aivoice.provider")
 
@@ -125,12 +127,18 @@ class FalProvider:
     """fal.ai queue API: POST {base}/{model} → { status_url, response_url },
     poll status until COMPLETED, then fetch the result JSON."""
 
+    def __init__(self, api_key: str):
+        self._api_key = api_key
+
     # ---------- queue plumbing ----------
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Key {settings.fal_api_key}"}
+        return {"Authorization": f"Key {self._api_key}"}
 
-    async def _run(self, model: str, payload: dict, timeout_sec: int | None = None) -> dict:
+    async def _run(
+        self, model: str, payload: dict, timeout_sec: int | None = None, units: float | None = None,
+    ) -> dict:
+        """units = billable units of the request (characters / minutes), see provider_costs."""
         timeout = httpx.Timeout(30.0, read=120.0)
         async with httpx.AsyncClient(timeout=timeout) as client:
             submit = await client.post(
@@ -141,6 +149,10 @@ class FalProvider:
                 raise ProviderError(f"fal submit failed: {submit.status_code}")
             sub = submit.json()
             status_url, response_url = sub["status_url"], sub["response_url"]
+            usage_id = await provider_costs.open_call(
+                model=model, units=units, request_id=sub.get("request_id"),
+                status_url=status_url, response_url=response_url,
+            )
 
             deadline = time.monotonic() + (timeout_sec or settings.fal_timeout_sec)
             while True:
@@ -153,13 +165,19 @@ class FalProvider:
                     break
                 if state in ("FAILED", "CANCELLED", "ERROR"):
                     log.error("fal job %s failed: %s", model, status)
+                    await provider_costs.settle_failed(usage_id)
                     raise ProviderError(f"fal job failed: {state}")
 
             result = await client.get(response_url, headers=self._headers())
             if result.status_code >= 400:
                 log.error("fal result %s -> %s: %s", model, result.status_code, result.text[:500])
+                await provider_costs.settle_failed(usage_id)
                 raise ProviderError(f"fal result failed: {result.status_code}")
-            return result.json()
+            data = result.json()
+            await provider_costs.settle_ok(
+                usage_id, model, units, data, result.headers.get("x-fal-billable-units")
+            )
+            return data
 
     async def _upload_source(self, source: AudioSource) -> str:
         """Uploads source audio to fal CDN storage and returns its URL.
@@ -234,7 +252,10 @@ class FalProvider:
         if boost:
             payload["language_boost"] = boost
 
-        result = await self._run(settings.fal_speech_model, payload)
+        model = settings.fal_speech_model
+        result = await self._run(
+            model, payload, units=provider_costs.units_for(model, characters=len(text))
+        )
         data, mime, ext = await self._download(self._audio_url(result))
         duration = (result.get("duration_ms") or 0) / 1000
         return ProviderResult(
@@ -254,7 +275,10 @@ class FalProvider:
             "voice": provider_voice_id,
             "output_format": "mp3_44100_128",
         }
-        result = await self._run(settings.fal_vc_model, payload)
+        model = settings.fal_vc_model
+        result = await self._run(
+            model, payload, units=provider_costs.units_for(model, seconds=source_duration_sec)
+        )
         data, mime, ext = await self._download(self._audio_url(result))
         return ProviderResult(
             provider_job_id=f"fal-vc-{uuid.uuid4().hex[:12]}",
@@ -276,7 +300,11 @@ class FalProvider:
         if source_language:
             payload["source_lang"] = source_language
 
-        result = await self._run(settings.fal_dubbing_model, payload, timeout_sec=3300)
+        model = settings.fal_dubbing_model
+        result = await self._run(
+            model, payload, timeout_sec=3300,
+            units=provider_costs.units_for(model, seconds=source_duration_sec),
+        )
         data, mime, ext = await self._download(self._audio_url(result))
         return ProviderResult(
             provider_job_id=f"fal-dub-{uuid.uuid4().hex[:12]}",
@@ -320,13 +348,9 @@ class FalProvider:
 
 
 _mock = MockProvider()
-_fal: FalProvider | None = None
 
 
-def get_provider() -> MockProvider | FalProvider:
-    global _fal
-    if settings.fal_api_key:
-        if _fal is None:
-            _fal = FalProvider()
-        return _fal
-    return _mock
+async def get_provider() -> MockProvider | FalProvider:
+    async with SessionMaker() as db:
+        api_key = await credentials.resolve(db, credentials.FAL_API_KEY)
+    return FalProvider(api_key) if api_key else _mock

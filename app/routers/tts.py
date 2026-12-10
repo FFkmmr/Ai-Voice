@@ -1,14 +1,13 @@
 from fastapi import APIRouter, Response
 from sqlalchemy import func, select
 
-from app.config import settings
 from app.deps import DB, CurrentUser, get_owned_project
 from app.errors import ApiError
 from app.models import BlockVariant, Project, ProjectBlock
 from app.presenters import job_accepted, job_out
 from app.schemas import GenerateAcceptedResponse, JobAcceptedResponse, TTSGenerateRequest, TTSPreviewRequest
 from app.routers._common import check_jobs_rate_limit, get_voice_checked, plan_limit
-from app.services import credits, ratelimit
+from app.services import credits, crm_runtime, ratelimit
 from app.services import jobs as jobs_service
 
 router = APIRouter(prefix="/tts", tags=["TTS"])
@@ -18,10 +17,11 @@ router = APIRouter(prefix="/tts", tags=["TTS"])
 async def tts_generate(body: TTSGenerateRequest, db: DB, user: CurrentUser):
     """Quick Create: text -> project with one block -> generation job.
     With project_id the block is appended to an existing project."""
-    if len(body.text) > settings.block_text_max:
+    cfg = await crm_runtime.effective_settings(db)
+    if len(body.text) > cfg.block_text_max:
         raise ApiError(
-            400, "TEXT_TOO_LONG", f"Maximum {settings.block_text_max} characters",
-            {"max": settings.block_text_max, "actual": len(body.text)},
+            400, "TEXT_TOO_LONG", f"Maximum {cfg.block_text_max} characters",
+            {"max": cfg.block_text_max, "actual": len(body.text)},
         )
     voice = await get_voice_checked(db, user, body.voice_id, feature="tts")
     await check_jobs_rate_limit(db, user)
@@ -68,6 +68,7 @@ async def tts_generate(body: TTSGenerateRequest, db: DB, user: CurrentUser):
     db.add(variant)
     await db.flush()
 
+    rate = await crm_runtime.tariff(db, "tts")
     job = await jobs_service.create_job(
         db,
         user_id=user.id,
@@ -75,9 +76,9 @@ async def tts_generate(body: TTSGenerateRequest, db: DB, user: CurrentUser):
         params={
             "text": body.text, "voice_id": body.voice_id, "style_id": body.style_id,
             "speed": body.speed, "pitch": body.pitch, "language": body.language,
-            "auto_activate": True,
+            "auto_activate": True, "credit_rate": rate,
         },
-        cost_estimate=credits.estimate_tts_cost(body.text),
+        cost_estimate=credits.estimate_tts_cost(body.text, rate),
         description=f"TTS: {project.title}",
         project_id=project.id,
         block_id=block.id,
@@ -97,13 +98,14 @@ async def tts_generate(body: TTSGenerateRequest, db: DB, user: CurrentUser):
 @router.post("/preview", response_model=JobAcceptedResponse, status_code=202)
 async def tts_preview(body: TTSPreviewRequest, db: DB, user: CurrentUser, response: Response):
     """Free quick listen before saving. Not attached to a project, asset lives 24h."""
-    if len(body.text) > settings.preview_text_max:
+    cfg = await crm_runtime.effective_settings(db)
+    if len(body.text) > cfg.preview_text_max:
         raise ApiError(
-            400, "TEXT_TOO_LONG", f"Maximum {settings.preview_text_max} characters for a preview",
-            {"max": settings.preview_text_max, "actual": len(body.text)},
+            400, "TEXT_TOO_LONG", f"Maximum {cfg.preview_text_max} characters for a preview",
+            {"max": cfg.preview_text_max, "actual": len(body.text)},
         )
     await get_voice_checked(db, user, body.voice_id, feature="tts")
-    limit = await plan_limit(db, user, settings.rl_tts_preview)
+    limit = await plan_limit(db, user, cfg.rl_tts_preview)
     headers = ratelimit.check("tts_preview", user.id, limit, "PREVIEW_LIMIT_EXCEEDED")
     response.headers.update(headers)
 

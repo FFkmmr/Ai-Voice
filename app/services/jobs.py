@@ -31,7 +31,7 @@ from app.models import (
     Voice,
     new_uuid,
 )
-from app.services import audio, credits, pronunciation, storage
+from app.services import audio, credits, crm_runtime, pronunciation, provider_costs, storage
 from app.services.provider import AudioSource, ProviderError, ProviderResult, get_provider
 
 log = logging.getLogger("aivoice.jobs")
@@ -169,6 +169,9 @@ async def _process(db: AsyncSession, job: RenderJob) -> None:
         "project_render": _process_project_render,
         "export": _process_export,
     }
+    provider_costs.usage_scope.set(
+        provider_costs.Scope(job.job_type, user_id=job.user_id, render_job_id=job.id)
+    )
     await handlers[job.job_type](db, job)
 
 
@@ -239,7 +242,7 @@ async def _process_tts_like(db: AsyncSession, job: RenderJob) -> None:
         # the rule under preview is passed inline, not stored
         text = pronunciation._apply_one(text, p["term"], p["pronunciation"])
 
-    result = await get_provider().tts(
+    result = await (await get_provider()).tts(
         text, voice.provider_voice_id,
         speed=p.get("speed", 1.0), pitch=p.get("pitch", 0),
         style=p.get("style_id"), language=p.get("language"),
@@ -268,7 +271,7 @@ async def _process_voice_change(db: AsyncSession, job: RenderJob) -> None:
     voice = await _voice_for(db, p["voice_id"])
     vc_id = voice.vc_voice_id or voice.provider_voice_id  # fallback for MockProvider / missing mapping
     source = await _source_audio(db, job)
-    result = await get_provider().convert_voice(source, p["source_duration"], vc_id)
+    result = await (await get_provider()).convert_voice(source, p["source_duration"], vc_id)
     job.provider_job_id = result.provider_job_id
     job.progress = 100
     asset = await _save_result(db, job, result)
@@ -281,7 +284,7 @@ async def _process_dubbing(db: AsyncSession, job: RenderJob) -> None:
     if p.get("voice_id"):
         provider_voice = (await _voice_for(db, p["voice_id"])).provider_voice_id
     source = await _source_audio(db, job)
-    result = await get_provider().dub(
+    result = await (await get_provider()).dub(
         source, p["source_duration"], p["target_language"], provider_voice,
         source_language=p.get("source_language"),
     )
@@ -376,9 +379,12 @@ async def _finish_ok(db: AsyncSession, job: RenderJob) -> None:
     if job.credits_held > 0:
         asset = await db.get(Asset, job.output_asset_id) if job.output_asset_id else None
         duration = asset.duration if asset and asset.duration else 0
-        multiplier = 2 if job.job_type == "dubbing" else 1
+        rate = job.params_json.get("credit_rate")
+        if rate is None:  # job created before tariffs were stored with the job
+            tariff_id = crm_runtime.JOB_TARIFF.get(job.job_type)
+            rate = await crm_runtime.tariff(db, tariff_id) if tariff_id else 1
         actual = min(
-            credits.estimate_duration_cost(duration, multiplier) if duration else job.credits_held,
+            credits.estimate_duration_cost(duration, rate) if duration else job.credits_held,
             job.credits_held,  # never charge above the reserved estimate
         )
         await credits.settle_success(db, job.id, actual)

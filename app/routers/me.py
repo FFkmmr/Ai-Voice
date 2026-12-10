@@ -1,4 +1,4 @@
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 
 from fastapi import APIRouter
 
@@ -7,10 +7,12 @@ from app.models import (
     Asset,
     BlockVariant,
     CreditLedger,
+    CrmSubscriptionGrant,
     ProcessedTransaction,
     Project,
     ProjectBlock,
     PronunciationRule,
+    ProviderUsage,
     RefreshSession,
     RenderJob,
     Subscription,
@@ -42,8 +44,13 @@ async def delete_me(db: DB, user: CurrentUser):
     await db.execute(delete(BlockVariant).where(BlockVariant.block_id.in_(block_ids)))
     await db.execute(delete(ProjectBlock).where(ProjectBlock.project_id.in_(project_ids)))
     for table in (RenderJob, Asset, PronunciationRule, Project, CreditLedger,
-                  ProcessedTransaction, Subscription, RefreshSession):
+                  ProcessedTransaction, Subscription, RefreshSession, CrmSubscriptionGrant):
         await db.execute(delete(table).where(table.user_id == user.id))
+    # provider spend stays in the daily totals, detached from the deleted account
+    await db.execute(
+        update(ProviderUsage).where(ProviderUsage.user_id == user.id)
+        .values(user_id=None, render_job_id=None)
+    )
     await db.execute(delete(User).where(User.id == user.id))
     await db.commit()
     return None
@@ -66,6 +73,6 @@ async def get_credits(db: DB, user: CurrentUser):
         balance=balance,
         held=held,
         available=balance - held,
-        monthly_grant=credits.monthly_grant_for(sub.plan),
+        monthly_grant=await credits.monthly_grant(db, sub),
         grant_renews_at=sub.renew_at,
     )

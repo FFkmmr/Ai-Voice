@@ -10,7 +10,7 @@ from app.errors import not_found
 from app.models import Voice
 from app.schemas import VoiceResponse, VoicesListResponse
 from app.services.provider import get_provider
-from app.services import storage
+from app.services import provider_costs, storage
 
 router = APIRouter(prefix="/voices", tags=["Voices"])
 
@@ -105,7 +105,8 @@ async def voice_preview(voice_id: str, db: DB):
             rel = _cached_preview(voice_id)  # re-check after acquiring the lock
             if rel is None:
                 phrase = SAMPLE_PHRASE.get(voice.language, SAMPLE_PHRASE["en"])
-                result = await get_provider().tts(
+                provider_costs.usage_scope.set(provider_costs.Scope("voice_preview"))
+                result = await (await get_provider()).tts(
                     phrase, voice.provider_voice_id, language=voice.language
                 )
                 rel = f"previews/{voice_id}{result.ext}"

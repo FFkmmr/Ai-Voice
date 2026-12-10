@@ -35,6 +35,10 @@ class Settings(BaseSettings):
 
     # --- admin ---
     admin_api_key: str = "dev-admin-key-change-me"
+    # Fernet key(s), comma-separated, for provider keys set from the CRM
+    # (/v1/admin/credentials). Unset = credentials are read-only (.env values only).
+    # Generate: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    credentials_encryption_key: str | None = None
 
     # --- storage ---
     storage_dir: str = "./storage"
@@ -50,6 +54,8 @@ class Settings(BaseSettings):
         "com.aivoice.plus.monthly": "plus",
         "com.aivoice.pro.monthly": "pro",
     }
+    # credits charged per second of resulting audio (defaults; the CRM overrides them)
+    credit_tariffs: dict[str, float] = {"tts": 1, "voice_change": 1, "dubbing": 2}
 
     # --- limits ---
     block_text_max: int = 2000

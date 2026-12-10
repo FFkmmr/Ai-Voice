@@ -1,11 +1,12 @@
 """Incoming webhooks from external services.
 
-POST /webhooks/adapty — purchase/renewal/cancel/expiration events from Adapty.
+POST /webhooks/adapty (alias: POST /billing/adapty/webhook) — purchase/renewal/
+cancel/expiration events from Adapty.
 
 Auth: Adapty does NOT HMAC-sign payloads. It sends a static custom header that
 the operator configures in the Adapty dashboard. We use a standard bearer token:
 
-    Authorization: Bearer <ADAPTY_WEBHOOK_SECRET>
+    Authorization: Bearer <ADAPTY_WEBHOOK_SECRET>   (or the value set from the CRM)
 
 compared in constant time. Missing/invalid token -> 401; secret not configured
 -> 500 (fail-closed).
@@ -28,15 +29,15 @@ from datetime import datetime
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from app.config import settings
 from app.deps import DB
 from app.models import ProcessedTransaction, User
 from app.schemas import AdaptyWebhookResponse
-from app.services import credits
+from app.services import credentials, credits
 
 log = logging.getLogger("aivoice.webhooks")
 
 router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
+billing_router = APIRouter(prefix="/billing", tags=["Webhooks"])
 
 # event_type (lowercased) -> action. Both Adapty naming variants supported.
 EVENT_ACTION = {
@@ -62,6 +63,9 @@ class AdaptyEvent:
     customer_user_id: str | None = None
     vendor_product_id: str | None = None
     expires_at: datetime | None = None
+    price_usd: float | None = None  # None = not reported
+    store: str | None = None
+    environment: str | None = None
 
 
 def _first(*vals):
@@ -84,13 +88,23 @@ def _parse_dt(value) -> datetime | None:
         return None
 
 
+def _as_price(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _as_label(value, max_len: int) -> str | None:
+    return value[:max_len] if isinstance(value, str) and value else None
+
+
 def parse_adapty_event(payload: dict) -> AdaptyEvent:
     """Defensive parse — fields are scattered across Adapty SDK versions; never raises."""
     profile = _as_dict(payload.get("profile"))
     props = _as_dict(payload.get("event_properties"))
     event_type = (payload.get("event_type") or "").strip().lower() or None
     return AdaptyEvent(
-        event_id=_first(payload.get("event_id"), payload.get("id")),
+        event_id=_first(payload.get("event_id"), payload.get("id"), props.get("profile_event_id")),
         event_type=event_type,
         customer_user_id=_first(
             payload.get("customer_user_id"),
@@ -103,7 +117,12 @@ def parse_adapty_event(payload: dict) -> AdaptyEvent:
             payload.get("vendor_product_id"),
             payload.get("product_id"),
         ),
-        expires_at=_parse_dt(_first(props.get("expires_at"), profile.get("expires_at"))),
+        expires_at=_parse_dt(_first(
+            props.get("expires_at"), props.get("subscription_expires_at"), profile.get("expires_at")
+        )),
+        price_usd=_as_price(props.get("price_usd")),
+        store=_as_label(props.get("store"), 32),
+        environment=_as_label(props.get("environment"), 16),
     )
 
 
@@ -111,9 +130,10 @@ def _err(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": {"code": code, "message": message}})
 
 
+@billing_router.post("/adapty/webhook", response_model=AdaptyWebhookResponse)
 @router.post("/adapty", response_model=AdaptyWebhookResponse)
 async def adapty_webhook(request: Request, db: DB):
-    secret = settings.adapty_webhook_secret
+    secret = await credentials.resolve(db, credentials.ADAPTY_WEBHOOK_SECRET)
     if not secret:
         log.error("adapty webhook: ADAPTY_WEBHOOK_SECRET is not configured")
         return _err(500, "WEBHOOK_NOT_CONFIGURED", "ADAPTY_WEBHOOK_SECRET is not set")
@@ -176,7 +196,12 @@ async def adapty_webhook(request: Request, db: DB):
         product_marker = evt.event_type
 
     db.add(
-        ProcessedTransaction(transaction_id=dedup_key, user_id=user.id, product_id=product_marker)
+        ProcessedTransaction(
+            transaction_id=dedup_key, user_id=user.id, product_id=product_marker,
+            kind=action, event_type=evt.event_type,
+            price_usd=evt.price_usd if action == "purchase" else None,
+            store=evt.store, environment=evt.environment,
+        )
     )
     await db.commit()
     return AdaptyWebhookResponse(status="applied", action=action)

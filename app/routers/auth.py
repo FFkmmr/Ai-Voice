@@ -21,7 +21,7 @@ from app.security import (
     new_refresh_token,
     verify_password,
 )
-from app.services import credits, ratelimit
+from app.services import credits, crm_runtime, ratelimit
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
@@ -55,7 +55,8 @@ async def _create_user(db, email: str | None, auth_provider: str, **kwargs) -> U
     await db.flush()
     db.add(Subscription(user_id=user.id))
     await credits.grant(
-        db, user.id, settings.signup_grant, "signup_bonus", "Signup bonus"
+        db, user.id, (await crm_runtime.effective_settings(db)).signup_grant,
+        "signup_bonus", "Signup bonus",
     )
     return user
 

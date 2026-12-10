@@ -1,6 +1,8 @@
-"""Admin endpoints. Auth — X-Admin-Api-Key header; never shipped to the
-mobile app, used only from trusted admin tooling (support, promos,
-compensations)."""
+"""Legacy admin endpoints (support tooling). Auth — X-Admin-Api-Key or
+X-Admin-Key header with ADMIN_API_KEY; never shipped to the mobile app.
+The Broad CRM contract lives in crm_admin.py under the same prefix."""
+
+import hmac
 
 from datetime import datetime, timedelta, timezone
 
@@ -18,13 +20,21 @@ from app.schemas import (
     CreditsResponse,
     SubscriptionResponse,
 )
-from app.services import credits
+from app.services import catalog, credits
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
 
-def _require_admin(key: str | None) -> None:
-    if key is None or key != settings.admin_api_key:
+def admin_key_valid(*keys: str | None) -> bool:
+    """Constant-time; an empty configured secret rejects everything."""
+    secret = (settings.admin_api_key or "").encode()
+    if not secret:
+        return False
+    return any(hmac.compare_digest(key.encode(), secret) for key in keys if key)
+
+
+def _require_admin(*keys: str | None) -> None:
+    if not admin_key_valid(*keys):
         raise ApiError(401, "UNAUTHORIZED", "Invalid admin API key")
 
 
@@ -33,9 +43,10 @@ async def admin_grant_credits(
     body: AdminGrantCreditsRequest,
     db: DB,
     x_admin_api_key: str | None = Header(default=None, alias="X-Admin-Api-Key"),
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
 ):
     """Manual credit top-up for a user found by user_id."""
-    _require_admin(x_admin_api_key)
+    _require_admin(x_admin_api_key, x_admin_key)
     user = await db.get(User, body.user_id)
     if user is None:
         raise not_found("User")
@@ -53,7 +64,7 @@ async def admin_grant_credits(
             balance=balance,
             held=held,
             available=balance - held,
-            monthly_grant=credits.monthly_grant_for(sub.plan),
+            monthly_grant=await credits.monthly_grant(db, sub),
             grant_renews_at=sub.renew_at,
         ),
     )
@@ -64,11 +75,12 @@ async def admin_set_subscription(
     body: AdminSetSubscriptionRequest,
     db: DB,
     x_admin_api_key: str | None = Header(default=None, alias="X-Admin-Api-Key"),
+    x_admin_key: str | None = Header(default=None, alias="X-Admin-Key"),
 ):
     """Manually set a user's plan (promo / support / testing) without an Adapty
     purchase. plus/pro -> active until now + duration_days, optionally granting
     the plan's monthly credits; free -> downgrade."""
-    _require_admin(x_admin_api_key)
+    _require_admin(x_admin_api_key, x_admin_key)
     user = await db.get(User, body.user_id)
     if user is None:
         raise not_found("User")
@@ -77,14 +89,16 @@ async def admin_set_subscription(
     if body.plan == "free":
         sub.plan = "free"
         sub.status = "expired"
+        sub.product_id = None
         sub.renew_at = None
     else:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         sub.plan = body.plan
         sub.status = "active"
+        sub.product_id = None
         sub.renew_at = now + timedelta(days=body.duration_days)
         if body.grant_credits:
-            monthly = credits.monthly_grant_for(body.plan) or 0
+            monthly = await catalog.plan_grant(db, body.plan) or 0
             if monthly:
                 await credits.grant(
                     db, user.id, monthly, "admin_subscription",
@@ -102,7 +116,7 @@ async def admin_set_subscription(
             balance=balance,
             held=held,
             available=balance - held,
-            monthly_grant=credits.monthly_grant_for(sub.plan),
+            monthly_grant=await credits.monthly_grant(db, sub),
             grant_renews_at=sub.renew_at,
         ),
     )

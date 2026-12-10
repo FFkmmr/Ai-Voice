@@ -12,17 +12,24 @@ from datetime import datetime, timezone
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.errors import insufficient_credits
 from app.models import CreditLedger, Subscription
+from app.services import catalog
 
 
-def estimate_tts_cost(text: str) -> int:
-    return max(1, math.ceil(len(text) / 15))
+def charge(seconds: float, rate: float = 1) -> int:
+    """Credits for a duration at a tariff (credits per second); rate 0 = free."""
+    if rate <= 0:
+        return 0
+    return max(1, math.ceil(math.ceil(seconds) * rate))
 
 
-def estimate_duration_cost(duration_sec: float, multiplier: int = 1) -> int:
-    return max(1, math.ceil(duration_sec) * multiplier)
+def estimate_tts_cost(text: str, rate: float = 1) -> int:
+    return charge(len(text) / 15, rate)
+
+
+def estimate_duration_cost(duration_sec: float, rate: float = 1) -> int:
+    return charge(duration_sec, rate)
 
 
 async def get_balance(db: AsyncSession, user_id: str) -> tuple[int, int]:
@@ -132,8 +139,8 @@ async def get_subscription(db: AsyncSession, user_id: str) -> Subscription:
     return sub
 
 
-def monthly_grant_for(plan: str) -> int | None:
-    return settings.plan_monthly_grant.get(plan)
+async def monthly_grant(db: AsyncSession, sub: Subscription) -> int | None:
+    return await catalog.plan_grant(db, sub.plan, sub.product_id)
 
 
 async def apply_product(
@@ -144,27 +151,27 @@ async def apply_product(
     expires_at: datetime | None,
     original_transaction_id: str | None = None,
 ) -> bool:
-    """Applies a purchased product: subscription -> plan + monthly grant,
+    """Applies a purchased product: subscription -> plan + its credits,
     credit pack -> purchase entry. Returns False for unknown products.
     Idempotency is the caller's responsibility (ProcessedTransaction)."""
-    if product_id in settings.subscription_products:
-        plan = settings.subscription_products[product_id]
+    product = await catalog.get(db, product_id)
+    if product is None:
+        return False
+    if product.purchase_kind == catalog.SUBSCRIPTION:
+        plan = product.plan or "plus"
         sub = await get_subscription(db, user_id)
         sub.plan = plan
         sub.status = "active"
+        sub.product_id = product_id
         if original_transaction_id:
             sub.original_transaction_id = original_transaction_id
         sub.renew_at = expires_at
-        monthly = monthly_grant_for(plan) or 0
         await grant(
-            db, user_id, monthly, "subscription_renewal", f"Monthly {plan.capitalize()} credits"
+            db, user_id, product.tokens, "subscription_renewal", f"Monthly {plan.capitalize()} credits"
         )
         return True
-    if product_id in settings.credit_pack_products:
-        amount = settings.credit_pack_products[product_id]
-        await grant(
-            db, user_id, amount, f"credit_pack_{amount}", f"Credit pack +{amount}",
-            entry_type="purchase",
-        )
-        return True
-    return False
+    await grant(
+        db, user_id, product.tokens, f"credit_pack_{product.tokens}", f"Credit pack +{product.tokens}",
+        entry_type="purchase",
+    )
+    return True

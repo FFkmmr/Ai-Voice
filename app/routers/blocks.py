@@ -19,7 +19,7 @@ from app.schemas import (
     VariantCreateRequest,
 )
 from app.routers._common import check_jobs_rate_limit, get_voice_checked
-from app.services import credits
+from app.services import credits, crm_runtime
 from app.services import jobs as jobs_service
 
 router = APIRouter(tags=["Blocks"])
@@ -51,11 +51,12 @@ async def _block_variants(db, block_id: str) -> list[BlockVariant]:
     )
 
 
-def _validate_text(text: str) -> None:
-    if len(text) > settings.block_text_max:
+async def _validate_text(db, text: str) -> None:
+    block_text_max = (await crm_runtime.effective_settings(db)).block_text_max
+    if len(text) > block_text_max:
         raise ApiError(
-            400, "TEXT_TOO_LONG", f"Maximum {settings.block_text_max} characters per block",
-            {"max": settings.block_text_max, "actual": len(text)},
+            400, "TEXT_TOO_LONG", f"Maximum {block_text_max} characters per block",
+            {"max": block_text_max, "actual": len(text)},
         )
 
 
@@ -64,7 +65,7 @@ async def create_block(project_id: str, body: BlockCreateRequest, db: DB, user: 
     project = await get_owned_project(db, user.id, project_id)
     if project.type != "tts":
         raise ApiError(400, "VALIDATION_ERROR", "Blocks are available only in TTS projects")
-    _validate_text(body.text)
+    await _validate_text(db, body.text)
 
     blocks = list(
         (
@@ -75,10 +76,11 @@ async def create_block(project_id: str, body: BlockCreateRequest, db: DB, user: 
             )
         ).scalars()
     )
-    if len(blocks) >= settings.blocks_per_project_max:
+    blocks_max = (await crm_runtime.effective_settings(db)).blocks_per_project_max
+    if len(blocks) >= blocks_max:
         raise ApiError(
             400, "BLOCK_LIMIT_EXCEEDED",
-            f"Maximum {settings.blocks_per_project_max} blocks per project",
+            f"Maximum {blocks_max} blocks per project",
         )
 
     # insertion position + settings inheritance from the previous block
@@ -134,7 +136,7 @@ async def patch_block(block_id: str, body: BlockPatchRequest, db: DB, user: Curr
     block = await _get_owned_block(db, user.id, block_id)
     data = body.model_dump(exclude_unset=True)
     if "text" in data and data["text"] is not None:
-        _validate_text(data["text"])
+        await _validate_text(db, data["text"])
     if "voice_id" in data and data["voice_id"] is not None:
         await get_voice_checked(db, user, data["voice_id"], feature="tts")
 
@@ -193,7 +195,8 @@ async def _start_block_render(
     variant = BlockVariant(block_id=block.id, status="pending", settings_json=settings_snap)
     db.add(variant)
     await db.flush()
-    cost = credits.estimate_tts_cost(settings_snap["text"])
+    rate = await crm_runtime.tariff(db, "tts")
+    cost = credits.estimate_tts_cost(settings_snap["text"], rate)
     job = await jobs_service.create_job(
         db,
         user_id=user.id,
@@ -205,6 +208,7 @@ async def _start_block_render(
             "speed": settings_snap["speed"],
             "pitch": settings_snap["pitch"],
             "auto_activate": auto_activate,
+            "credit_rate": rate,
         },
         cost_estimate=cost,
         description="Block generation",
@@ -240,10 +244,11 @@ async def create_variant(block_id: str, db: DB, user: CurrentUser, body: Variant
     """Alternative take for A/B compare — does not switch the active variant."""
     block = await _get_owned_block(db, user.id, block_id)
     variants = await _block_variants(db, block.id)
-    if len(variants) >= settings.variants_per_block_max:
+    variants_max = (await crm_runtime.effective_settings(db)).variants_per_block_max
+    if len(variants) >= variants_max:
         raise ApiError(
             400, "VARIANT_LIMIT_EXCEEDED",
-            f"Maximum {settings.variants_per_block_max} variants per block — delete one or select a final",
+            f"Maximum {variants_max} variants per block — delete one or select a final",
         )
     overrides = body.model_dump(exclude_unset=True) if body else {}
     snap = _variant_settings_snapshot(block, overrides)

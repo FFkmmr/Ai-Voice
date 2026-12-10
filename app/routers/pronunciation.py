@@ -15,7 +15,7 @@ from app.schemas import (
     RulesListResponse,
 )
 from app.routers._common import get_voice_checked, plan_limit
-from app.services import ratelimit
+from app.services import crm_runtime, ratelimit
 from app.services import jobs as jobs_service
 
 router = APIRouter(prefix="/pronunciation-rules", tags=["Pronunciation"])
@@ -131,7 +131,7 @@ async def preview_rule(body: RulePreviewRequest, db: DB, user: CurrentUser, resp
     """Voices a sample phrase with the rule applied — the rule is passed inline,
     no need to save it first. Free, daily-limited; asset lives 24h."""
     await get_voice_checked(db, user, body.voice_id, feature="tts")
-    limit = await plan_limit(db, user, settings.rl_pronunciation_preview)
+    limit = await plan_limit(db, user, (await crm_runtime.effective_settings(db)).rl_pronunciation_preview)
     headers = ratelimit.check("pron_preview", user.id, limit, "PREVIEW_LIMIT_EXCEEDED")
     response.headers.update(headers)
 
