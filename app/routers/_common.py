@@ -8,19 +8,38 @@ from app.services import credits, crm_runtime, ratelimit
 
 
 async def get_voice_checked(
-    db: AsyncSession, user: User, voice_id: str, feature: str | None = None
+    db: AsyncSession,
+    user: User,
+    voice_id: str,
+    feature: str | None = None,
+    style_id: str | None = None,
 ) -> Voice:
-    """Active voice + premium gating + feature support."""
+    """Active voice + premium gating + feature support + style support."""
     voice = await db.get(Voice, voice_id)
     if voice is None or not voice.is_active:
         raise not_found("Voice")
     if feature and feature not in (voice.supported_features or []):
         raise ApiError(400, "VALIDATION_ERROR", "This voice does not support this feature")
+    check_style(voice, style_id)
     if voice.is_premium:
         sub = await credits.get_subscription(db, user.id)
         if not sub.is_paid:
             raise premium_voice_required()
     return voice
+
+
+def check_style(voice: Voice, style_id: str | None) -> None:
+    """style_id must be one of the voice's catalog styles (GET /v1/voices).
+    Rejected here, before credits are held — otherwise the provider refuses the
+    payload mid-generation and the job fails as if the service were down."""
+    if style_id is None:
+        return
+    allowed = voice.styles or []
+    if style_id not in allowed:
+        raise ApiError(
+            400, "VALIDATION_ERROR", "This voice does not support this style",
+            {"style_id": style_id, "allowed_styles": allowed},
+        )
 
 
 async def check_jobs_rate_limit(db: AsyncSession, user: User) -> None:

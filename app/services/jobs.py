@@ -32,7 +32,13 @@ from app.models import (
     new_uuid,
 )
 from app.services import audio, credits, crm_runtime, pronunciation, provider_costs, storage
-from app.services.provider import AudioSource, ProviderError, ProviderResult, get_provider
+from app.services.provider import (
+    AudioSource,
+    ProviderBadRequest,
+    ProviderError,
+    ProviderResult,
+    get_provider,
+)
 
 log = logging.getLogger("aivoice.jobs")
 
@@ -134,6 +140,10 @@ async def _worker_loop(idx: int) -> None:
                                        "Generation timed out. Credits were refunded.")
                 except JobFailure as exc:
                     await _finish_fail(db, job, exc.code, exc.message)
+                except ProviderBadRequest:
+                    log.exception("job %s rejected by provider", job_id)
+                    await _finish_fail(db, job, "PROVIDER_REJECTED",
+                                       "The generation request was rejected. Credits were refunded.")
                 except ProviderError:
                     log.exception("job %s provider error", job_id)
                     await _finish_fail(db, job, "PROVIDER_FAILED",

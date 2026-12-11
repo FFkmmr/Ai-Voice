@@ -95,7 +95,7 @@ async def create_block(project_id: str, body: BlockCreateRequest, db: DB, user: 
     voice_id = body.voice_id or (prev.voice_id if prev else None)
     if voice_id is None:
         raise ApiError(400, "VALIDATION_ERROR", "voice_id is required for the first block")
-    await get_voice_checked(db, user, voice_id, feature="tts")
+    await get_voice_checked(db, user, voice_id, feature="tts", style_id=body.style_id)
 
     block = ProjectBlock(
         project_id=project.id,
@@ -139,6 +139,12 @@ async def patch_block(block_id: str, body: BlockPatchRequest, db: DB, user: Curr
         await _validate_text(db, data["text"])
     if "voice_id" in data and data["voice_id"] is not None:
         await get_voice_checked(db, user, data["voice_id"], feature="tts")
+    if data.get("style_id") is not None:
+        # the style must fit the voice the block ends up with, old or new
+        await get_voice_checked(
+            db, user, data.get("voice_id") or block.voice_id, feature="tts",
+            style_id=data["style_id"],
+        )
 
     audio_changed = False
     for field, value in data.items():
@@ -252,7 +258,11 @@ async def create_variant(block_id: str, db: DB, user: CurrentUser, body: Variant
         )
     overrides = body.model_dump(exclude_unset=True) if body else {}
     snap = _variant_settings_snapshot(block, overrides)
-    await get_voice_checked(db, user, snap["voice_id"], feature="tts")
+    # only an explicitly requested style is validated — a stale one stored on the
+    # block still renders (the provider mapping drops an unknown emotion)
+    await get_voice_checked(
+        db, user, snap["voice_id"], feature="tts", style_id=overrides.get("style_id"),
+    )
     return await _start_block_render(db, user, block, snap, False)
 
 
