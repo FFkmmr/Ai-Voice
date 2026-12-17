@@ -891,7 +891,7 @@ class TestCredentials:
         raw = get(client, "/credentials")
         assert set(raw) == {"items"}
         items = {i["credential_id"]: i for i in crm_credentials.credential_items(raw)}
-        assert set(items) == {"fal.api_key", "adapty.webhook_secret"}
+        assert set(items) == {"fal.api_key", "adapty.webhook_secret", "cloudpayments.api_token"}
         for item in items.values():
             assert set(item) == self.TRANSIT | {"constraints"}
             self.crm_item(item)

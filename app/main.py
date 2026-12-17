@@ -14,6 +14,7 @@ from app.routers import (
     auth,
     billing,
     blocks,
+    cloudpayments,
     crm_admin,
     jobs,
     me,
@@ -69,6 +70,7 @@ for router in (
     billing.router,
     webhooks.router,
     webhooks.billing_router,
+    cloudpayments.router,
     admin.router,
     crm_admin.router,
 ):

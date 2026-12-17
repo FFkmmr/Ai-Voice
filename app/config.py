@@ -1,3 +1,4 @@
+import json
 from functools import lru_cache
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -28,6 +29,42 @@ class Settings(BaseSettings):
     # does NOT HMAC-sign payloads). REQUIRED in prod: if unset the webhook is
     # fail-closed and returns 500. Generate: python -c "import secrets; print(secrets.token_urlsafe(32))"
     adapty_webhook_secret: str | None = None
+
+    # --- CloudPayments through the BroadApps payment aggregator (as in Chat Bot) ---
+    # App id and token are the .env values under the CRM setting `cloudpayments.app_id` and the
+    # CRM credential `cloudpayments.api_token`; either one empty switches card payments off
+    # (checkout/status/cancel -> 503, webhook -> 500).
+    cloudpayments_api_base: str = "https://pay.broadapps.dev/api/v1"
+    cloudpayments_app_id: str = ""
+    cloudpayments_api_token: str = ""
+    # Aggregator payment statuses meaning "paid", comma-separated.
+    cloudpayments_paid_statuses: str = "succeeded"
+    # A verified payment older than this is not credited.
+    cloudpayments_payment_freshness_hours: int = 72
+    cloudpayments_webhook_rate_limit_per_ip: int = 120
+    # JSON: aggregator product code -> credits, for codes outside the product catalog.
+    cloudpayments_product_tokens: str = "{}"
+    # Credits of a subscription whose code is neither in the catalog nor in the map above.
+    cloudpayments_subscription_tokens_grant: int = 100
+
+    def cloudpayments_paid_status_set(self) -> frozenset[str]:
+        """Statuses meaning "paid"; empty -> ``succeeded``."""
+        statuses = {s.strip().lower() for s in (self.cloudpayments_paid_statuses or "").split(",") if s.strip()}
+        return frozenset(statuses or {"succeeded"})
+
+    def cloudpayments_product_token_map(self) -> dict[str, int]:
+        """Valid ``CLOUDPAYMENTS_PRODUCT_TOKENS`` entries, keys lowercased; broken JSON -> empty."""
+        try:
+            parsed = json.loads(self.cloudpayments_product_tokens or "{}")
+        except ValueError:
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        return {
+            code.strip().lower(): tokens
+            for code, tokens in parsed.items()
+            if isinstance(code, str) and code.strip() and type(tokens) is int and tokens > 0
+        }
 
     # --- redis ---
     # None = in-memory fallback (dev/test). Set to e.g. redis://localhost:6379/0 in prod.

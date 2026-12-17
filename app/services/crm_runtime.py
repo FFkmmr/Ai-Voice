@@ -3,6 +3,7 @@ of product settings. Overrides live in `crm_overrides` and are read from the
 database on use, so every worker honours a change immediately.
 """
 
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -17,6 +18,7 @@ SETTING = "setting"
 
 TARIFF_TOKENS_MAX = 1000
 TARIFF_DECIMAL_PLACES = 2
+CLOUDPAYMENTS_APP_ID = "cloudpayments.app_id"
 
 
 class CrmBadRequest(Exception):
@@ -62,13 +64,27 @@ class SettingSpec:
     label: str
     group: str
     minimum: int
-    maximum: int
+    maximum: int  # for kind "text": the maximum length
+    kind: str = "integer"  # integer | text
+    description: str = ""
 
-    def base(self, cfg: Settings) -> int:
+    def base(self, cfg: Settings) -> int | str:
         value = getattr(cfg, self.field)
+        if self.kind == "text":
+            return str(value or "").strip()
         return int(value if self.index is None else value[self.index])
 
-    def parse(self, value: object) -> int:
+    def parse(self, value: object) -> int | str:
+        if self.kind == "text":
+            # "" is allowed: it switches the feature off
+            if not isinstance(value, str):
+                raise CrmBadRequest(f"{self.setting_id} must be a string")
+            text = value.strip()
+            if len(text) > self.maximum:
+                raise CrmBadRequest(f"{self.setting_id} must be at most {self.maximum} characters")
+            if any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in text):
+                raise CrmBadRequest(f"{self.setting_id} must not contain whitespace or control characters")
+            return text
         if isinstance(value, bool) or not isinstance(value, (str, int)):
             raise CrmBadRequest(f"{self.setting_id} must be an integer")
         text = str(value).strip()
@@ -107,6 +123,14 @@ SETTINGS: tuple[SettingSpec, ...] = (
     *_pair("rl_tts_preview", "TTS previews per 24h", "Rate limits", 0, 100_000),
     *_pair("rl_pronunciation_preview", "Pronunciation previews per 24h", "Rate limits", 0, 100_000),
     *_pair("rl_translate", "Translations per 24h", "Rate limits", 0, 100_000),
+    SettingSpec(
+        CLOUDPAYMENTS_APP_ID, "cloudpayments_app_id", None, "UUID CloudPayments", "CloudPayments", 0, 128,
+        kind="text",
+        description=(
+            "App id (app_id) in the BroadApps payment aggregator (CLOUDPAYMENTS_APP_ID). Card payments "
+            "work when both it and API KEY CloudPayments are set."
+        ),
+    ),
 )
 _SETTING_BY_ID = {s.setting_id: s for s in SETTINGS}
 
@@ -208,7 +232,7 @@ async def update_tariff(
 
 # ---------- settings ----------
 
-def _setting_value(spec: SettingSpec, row: CrmOverride | None, cfg: Settings) -> int:
+def _setting_value(spec: SettingSpec, row: CrmOverride | None, cfg: Settings) -> int | str:
     if row is not None:
         try:
             return spec.parse(row.value.get("v"))
@@ -238,6 +262,18 @@ async def effective_settings(db: AsyncSession) -> Settings:
 
 
 def _setting_item(spec: SettingSpec, row: CrmOverride | None) -> dict:
+    if spec.kind == "text":
+        return {
+            "setting_id": spec.setting_id,
+            "type": "string",
+            "label": spec.label,
+            "value": str(_setting_value(spec, row, settings)),
+            "group": spec.group,
+            "description": spec.description,
+            "constraints": {"max_length": spec.maximum},
+            "readonly": False,
+            "updated_at": aware(row.updated_at) if row is not None else None,
+        }
     return {
         "setting_id": spec.setting_id,
         "type": "string",
@@ -249,6 +285,12 @@ def _setting_item(spec: SettingSpec, row: CrmOverride | None) -> dict:
         "readonly": False,
         "updated_at": aware(row.updated_at) if row is not None else None,
     }
+
+
+async def setting_value(db: AsyncSession, setting_id: str) -> int | str:
+    """Effective value of one setting, read from the database now."""
+    spec = _SETTING_BY_ID[setting_id]
+    return _setting_value(spec, await db.get(CrmOverride, (SETTING, setting_id)), settings)
 
 
 async def list_settings(db: AsyncSession) -> list[dict]:
@@ -264,11 +306,11 @@ async def update_setting(
         raise CrmBadRequest("Unknown setting")
     row = await db.get(CrmOverride, (SETTING, setting_id))
     check_version(row.updated_at if row is not None else None, if_updated_at)
-    number = spec.parse(value)
+    parsed = spec.parse(value)
     previous = _setting_value(spec, row, settings)
-    changed = previous != number
+    changed = previous != parsed
     if changed:
-        row = await _store(db, SETTING, setting_id, row, number, actor)
+        row = await _store(db, SETTING, setting_id, row, parsed, actor)
         await db.commit()
     return {
         **_setting_item(spec, row),

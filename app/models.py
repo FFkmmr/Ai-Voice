@@ -93,7 +93,8 @@ class CreditLedger(Base):
 
 
 class ProcessedTransaction(Base):
-    """Idempotency for Adapty webhook events (dedup by event_id)."""
+    """Purchase journal and idempotency: Adapty events (dedup by event_id) and verified
+    CloudPayments payments (transaction_id ``cp-txn:{payment_id}``, amount in price_local/currency)."""
 
     __tablename__ = "processed_transactions"
 
@@ -105,6 +106,24 @@ class ProcessedTransaction(Base):
     price_usd: Mapped[float | None] = mapped_column(Numeric(12, 4), nullable=True)  # None = not reported
     store: Mapped[str | None] = mapped_column(String(32), nullable=True)
     environment: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # amount actually charged in the payment's own currency (CloudPayments: RUB); None = unknown
+    price_local: Mapped[float | None] = mapped_column(Numeric(12, 2), nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class CloudPaymentsCheckout(Base):
+    """A payment link issued by the BroadApps aggregator. provider_payment_id is the aggregator
+    payment the status poll bound the link to (link id and payment id may differ). Payments
+    themselves are journaled in processed_transactions (``cp-txn:{payment_id}``)."""
+
+    __tablename__ = "cloudpayments_checkouts"
+
+    payment_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    user_id: Mapped[str] = mapped_column(String(36), index=True)
+    product_id: Mapped[str] = mapped_column(String(128))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    provider_payment_id: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 

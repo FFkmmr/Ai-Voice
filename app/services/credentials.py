@@ -20,6 +20,7 @@ from app.services.crm_runtime import CrmBadRequest, aware
 
 FAL_API_KEY = "fal.api_key"
 ADAPTY_WEBHOOK_SECRET = "adapty.webhook_secret"
+CLOUDPAYMENTS_API_TOKEN = "cloudpayments.api_token"
 
 MAX_LENGTH = 4096
 
@@ -42,6 +43,10 @@ SPECS: tuple[Spec, ...] = (
          "Key for TTS, voice changer, dubbing and translation. Empty = mock provider.", "fal_api_key"),
     Spec(ADAPTY_WEBHOOK_SECRET, "Adapty webhook secret", "Adapty",
          "Bearer secret of the purchase webhook; must match the Adapty console.", "adapty_webhook_secret"),
+    Spec(CLOUDPAYMENTS_API_TOKEN, "API KEY CloudPayments", "CloudPayments",
+         "Bearer token of the app in the BroadApps payment aggregator: card payment links, payment "
+         "verification and subscription cancel (CLOUDPAYMENTS_API_TOKEN). Empty = card payments off.",
+         "cloudpayments_api_token"),
 )
 _SPEC_BY_ID = {spec.credential_id: spec for spec in SPECS}
 

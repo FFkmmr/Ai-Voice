@@ -15,7 +15,7 @@ from app.models import (
     User,
     utcnow,
 )
-from app.services import catalog, credits
+from app.services import catalog, cloudpayments, credits
 from app.services.crm_runtime import CrmBadRequest, CrmConflict, CrmNotFound, aware
 
 PURCHASE = "purchase"
@@ -175,15 +175,21 @@ async def _require_user(db: AsyncSession, user_id: str, lock: bool = False) -> U
     return user
 
 
+def _card_payment():
+    """CloudPayments payments: RUB, no USD price; outside USD revenue and its completeness."""
+    return ProcessedTransaction.event_type.in_(cloudpayments.PAYMENT_EVENTS)
+
+
 async def _revenue(db: AsyncSession, user_id: str) -> dict | None:
     """None as soon as a part of the sum is unknown: a partial total is not a total."""
-    purchases, priced, income = (
+    purchases, card, priced, income = (
         await db.execute(
-            select(func.count(), func.count(ProcessedTransaction.price_usd),
-                   func.sum(ProcessedTransaction.price_usd))
+            select(func.count(), func.sum(case((_card_payment(), 1), else_=0)),
+                   func.count(ProcessedTransaction.price_usd), func.sum(ProcessedTransaction.price_usd))
             .where(ProcessedTransaction.user_id == user_id, ProcessedTransaction.kind == PURCHASE)
         )
     ).one()
+    purchases -= int(card or 0)
     untracked = (
         await db.execute(
             select(func.count(RenderJob.id)).where(
@@ -225,13 +231,20 @@ async def get_user(db: AsyncSession, user_id: str) -> dict:
         )
     ).one()
     credited, spent = int(credited or 0), -int(spent or 0)
-    last_payment = (
+    last = (
         await db.execute(
-            select(func.max(ProcessedTransaction.created_at)).where(
-                ProcessedTransaction.user_id == user.id, ProcessedTransaction.kind == PURCHASE
-            )
+            select(ProcessedTransaction.created_at, ProcessedTransaction.event_type)
+            .where(ProcessedTransaction.user_id == user.id, ProcessedTransaction.kind == PURCHASE)
+            .order_by(ProcessedTransaction.created_at.desc(), ProcessedTransaction.transaction_id.desc())
+            .limit(1)
         )
-    ).scalar_one()
+    ).first()
+    last_payment = last[0] if last else None
+    last_method = (
+        None if last is None
+        else "cloudpayments" if last[1] in cloudpayments.PAYMENT_EVENTS
+        else "adapty"
+    )
     products = await catalog.load(db)
     now = utcnow()
     active = _sub_active(sub, now)
@@ -249,7 +262,7 @@ async def get_user(db: AsyncSession, user_id: str) -> dict:
             "active": active,
             "expires_at": aware(sub.renew_at) if active else None,
             "last_payment_at": aware(last_payment),
-            "last_payment_method": "adapty" if last_payment else None,
+            "last_payment_method": last_method,
         },
         "revenue": await _revenue(db, user.id),
         "media_stats": None,
@@ -268,19 +281,29 @@ async def list_payments(db: AsyncSession, user_id: str, limit: int, offset: int)
         )
     ).scalars()
     products = await catalog.load(db)
+    return {"total": int(total), "items": [_payment_item(row, products) for row in rows]}
+
+
+def _payment_item(row: ProcessedTransaction, products: dict[str, catalog.Product]) -> dict:
+    title = products[row.product_id].name if row.product_id in products else row.product_id
+    if row.event_type in cloudpayments.PAYMENT_EVENTS:
+        # card payment: the amount actually charged, in its own currency (RUB)
+        known = row.price_local is not None and row.currency is not None
+        return {
+            "title": title,
+            "description": f"CloudPayments · {row.product_id}",
+            "amount": float(row.price_local) if known else None,
+            "currency": row.currency if known else None,
+            "status": "success",
+            "occurred_at": aware(row.created_at),
+        }
     return {
-        "total": int(total),
-        "items": [
-            {
-                "title": products[row.product_id].name if row.product_id in products else row.product_id,
-                "description": " · ".join(filter(None, (row.event_type, row.store, row.environment))) or None,
-                "amount": None if row.price_usd is None else float(row.price_usd),
-                "currency": None if row.price_usd is None else "USD",
-                "status": "success",
-                "occurred_at": aware(row.created_at),
-            }
-            for row in rows
-        ],
+        "title": title,
+        "description": " · ".join(filter(None, (row.event_type, row.store, row.environment))) or None,
+        "amount": None if row.price_usd is None else float(row.price_usd),
+        "currency": None if row.price_usd is None else "USD",
+        "status": "success",
+        "occurred_at": aware(row.created_at),
     }
 
 

@@ -77,7 +77,7 @@ submit → poll → fetch). Ключ убран → `MockProvider` (играбе
 | Пользователи | `GET /users`, `GET /users/{id}`, `GET /users/{id}/payments`, `GET /users/{id}/requests`, `GET /stats`, `POST /users/{id}/tokens`, `POST /users/{id}/subscription` |
 | Экономика | `GET /capabilities`, `GET/POST /products`, `PATCH/DELETE /products/{id}`, `GET /pricing`, `PATCH /pricing/{tariff_id}`, `GET /settings`, `PATCH /settings/{setting_id}` |
 | Расходы | `GET /costs/daily?date_from&date_to` |
-| Креденшлы | `GET /credentials`, `PATCH /credentials/{id}` (`fal.api_key`, `adapty.webhook_secret`; запись требует `CREDENTIALS_ENCRYPTION_KEY`) |
+| Креденшлы | `GET /credentials`, `PATCH /credentials/{id}` (`fal.api_key`, `adapty.webhook_secret`, `cloudpayments.api_token`; запись требует `CREDENTIALS_ENCRYPTION_KEY`) |
 
 - Каталог продуктов = продукты из конфига + таблица `crm_products`; он же используется при
   начислении по вебхуку Adapty (`POST /v1/webhooks/adapty`, он же `POST /v1/billing/adapty/webhook`).
@@ -91,6 +91,30 @@ submit → poll → fetch). Ключ убран → `MockProvider` (играбе
   `PUT /v1/uploads/{id}` и `GET /v1/files/{id}` (аналог presigned S3).
 - **mp3-экспорт** — требует ffmpeg в PATH; без него доступен исходный формат (wav).
 
+## Оплата картой: CloudPayments через агрегатор BroadApps
+
+Как в Chat Bot: бэкенд сам CloudPayments не вызывает и подпись не проверяет — всё идёт через
+`CLOUDPAYMENTS_API_BASE` (`https://pay.broadapps.dev/api/v1`). Код — `app/services/cloudpayments.py`,
+`app/routers/cloudpayments.py`.
+
+| Эндпоинт | Что делает |
+|---|---|
+| `POST /v1/billing/cloudpayments/checkout` (Bearer) | `{"productId","customerEmail"?}` → `POST /payments/link` (multipart `app_id`, `product_id`, `user_id` = наш user id, `customer_email`) → `{"paymentId","paymentUrl","status","expiresAt"}`; 422 `unknown_product`, 503 `cloudpayments_checkout_not_configured` |
+| `GET /v1/billing/cloudpayments/payments/{paymentId}` (Bearer) | журнал, затем `GET /users/{uid}/payments`; оплаченный, но не начисленный платёж начисляется сразу |
+| `POST /v1/billing/cloudpayments/cancel` (Bearer) | `GET /users/{uid}/subscriptions` → `POST /subscriptions/{id}/cancel`; RU-подписка → `grace_period` (доступ до конца периода) |
+| `POST /v1/billing/cloudpayments/webhook` (публичный) | только триггер: `Status=Completed` + `OperationType=Payment`, пользователь `AccountId` → `Data.user_id`; проверка `GET /users/{uid}/payments` своим токеном, окно 72 ч, `{"code":0}`; 500 без токена / при сбое агрегатора или БД |
+
+- Начисление: журнал `processed_transactions` (`cp-txn:{payment_id}`, `store=cloudpayments`), сумма и
+  валюта платежа — `price_local`/`currency` (RUB); `price_usd` пуст, USD-выручка CRM не меняется.
+  Кредиты: каталог (тип и кредиты продукта), иначе `CLOUDPAYMENTS_PRODUCT_TOKENS`, иначе для подписки
+  `CLOUDPAYMENTS_SUBSCRIPTION_TOKENS_GRANT`. Подписка: план до now + интервал из кода
+  (day/week/month/year, иначе 30 дней); более длинная активная подписка не сокращается.
+- CRM: креденшл `cloudpayments.api_token` («API KEY CloudPayments») и настройка
+  `cloudpayments.app_id` («UUID CloudPayments») поверх `CLOUDPAYMENTS_API_TOKEN`/`CLOUDPAYMENTS_APP_ID`,
+  читаются из БД на каждом вызове. Callback URL для BroadApps:
+  `https://corvexaapp.shop/v1/billing/cloudpayments/webhook`.
+- Переменные `CLOUDPAYMENTS_*` необязательны (см. `.env.example`); пусто = канал выключен.
+
 ## Тесты
 
 ```bash
@@ -98,6 +122,7 @@ pytest tests/             # все тесты вместе
 pytest tests/test_api.py  # 123 теста по OpenAPI-спецификации
 pytest tests/test_smoke.py # 15 e2e-тестов основных флоу
 pytest tests/test_crm_admin.py # контракт Broad CRM (схемы CRM — tests/contract/crm_schemas)
+pytest tests/test_cloudpayments.py # оплата картой через BroadApps (агрегатор замокан)
 ```
 
 Тесты используют SQLite in-memory в `%TEMP%` — Redis и PostgreSQL не нужны.
